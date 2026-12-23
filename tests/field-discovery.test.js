@@ -3,6 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const { JSDOM } = require('jsdom');
+const { installClock } = require('./helpers/page');
 
 let passed = 0;
 let failed = 0;
@@ -36,8 +37,12 @@ function assertEqual(actual, expected, message) {
   }
 }
 
+/* Tests run one at a time, each on the clock of the page it opened last. Real
+ * waits of a few milliseconds fail on a busy computer. */
+let clock = null;
+
 function delay(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+  return clock.tick(ms);
 }
 
 function installDomStubs(window) {
@@ -53,11 +58,7 @@ function installDomStubs(window) {
       set(value) { this.textContent = value; }
     });
   }
-  window.requestIdleCallback = (callback) => window.setTimeout(() => callback({
-    didTimeout: false,
-    timeRemaining() { return 1; }
-  }), 0);
-  window.cancelIdleCallback = (id) => window.clearTimeout(id);
+  clock = installClock(window, { idleGapMs: 1 });
   window.Element.prototype.getBoundingClientRect = function getBoundingClientRect() {
     return { width: 120, height: 24, top: 0, right: 120, bottom: 24, left: 0 };
   };

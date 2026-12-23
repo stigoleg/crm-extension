@@ -37,12 +37,17 @@ function assertEqual(actual, expected, message) {
   }
 }
 
+/* Tests run one at a time, each on the clock of the page it opened last. Real
+ * waits of a few milliseconds fail on a busy computer. */
+let clock = null;
+
 function delay(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+  return clock.tick(ms);
 }
 
 function installDomStubs(window) {
   window.self = window;
+  clock = installClock(window, { idleGapMs: 1 });
   if (!window.CSS) window.CSS = {};
   if (!window.CSS.escape) {
     window.CSS.escape = (value) => String(value).replace(/["\\]/g, '\\$&');
