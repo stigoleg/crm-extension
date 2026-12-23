@@ -225,6 +225,30 @@
   padding: 7px 8px;
 }
 
+/* The facts behind the "+2" button. Starts below ServiceNow's bar, so that it
+ * cannot reach the search field; ui.js sets where it starts from the left. */
+#sncrm-overview-panel .sncrm-more-list {
+  inset: calc(var(--sncrm-topbar-height, 55px) + 4px) auto auto 0;
+  max-width: 320px;
+  margin: 0;
+  padding: 4px 0;
+  background: #fff;
+  color: var(--sncrm-fg);
+  border: 1px solid var(--sncrm-border-strong);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.18);
+  pointer-events: auto;
+}
+#sncrm-overview-panel .sncrm-more-list .sncrm-fact {
+  padding: 6px 12px;
+  border-left: 0;
+}
+#sncrm-overview-panel .sncrm-more-list .sncrm-fact-value {
+  max-width: none;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 /* A message covers what is beside the buttons, and is gone after a moment. It
  * never takes up room of its own. */
 #sncrm-overview-panel .sncrm-status { position: absolute; }

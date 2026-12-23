@@ -60,8 +60,64 @@ test('key facts give way as the search field comes closer, and stay reachable', 
   const more = page.locator('.sncrm-more');
   await more.waitFor();
   assert.match(await more.getAttribute('title'), /^Stage: Proposal\nAPPS Status: Active\nDue Date 01\.02\.2020: overdue \d+ days$/);
+  assert.deepEqual(page.errors, []);
+});
+
+test('the "+2" button lists the facts that did not fit', async () => {
+  const page = await openPage(record('a'));
+  await panelWith(page, 'Harbour bid');
+  await page.locator('.sncrm-btn-toggle').click();
+  await moveSearch(page, '640px');
+  const more = page.locator('.sncrm-more');
+  await more.filter({ hasText: '+2' }).waitFor();
+  const listed = () => page.locator('.sncrm-more-list').evaluate((list) => (
+    list.checkVisibility() ? Array.from(list.children, (fact) => fact.innerText.replace(/\s+/g, ' ')) : null
+  ));
+  assert.equal(await listed(), null, 'closed at first');
+
   await more.click();
-  assert.equal(await page.locator('.sncrm-body').isVisible(), true, 'the button opens the panel');
+  const [status, due, ...others] = await listed();
+  assert.equal(status, 'APPS Status Active');
+  assert.match(due, /^Due Date 01\.02\.2020 overdue \d+ days$/);
+  assert.deepEqual(others, []);
+  assert.equal(await page.locator('.sncrm-body').isVisible(), false, 'the overview stays closed');
+  const place = await page.evaluate(() => {
+    const box = (selector) => document.querySelector(selector).getBoundingClientRect();
+    const list = box('.sncrm-more-list');
+    const top = document.elementFromPoint(list.left + list.width / 2, list.top + list.height / 2);
+    return { top: list.top, indent: list.left - box('.sncrm-more').left, onTop: !!top.closest('.sncrm-more-list') };
+  });
+  assert.ok(place.top >= 55, `starts at ${place.top} px, on ServiceNow's bar`);
+  assert.equal(place.indent, 0, 'right below its button');
+  assert.equal(place.onTop, true, 'nothing covers it');
+
+  // It keeps up with the room there is, without closing.
+  await moveSearch(page, '520px');
+  await more.filter({ hasText: '+3' }).waitFor();
+  assert.equal((await listed()).length, 3);
+  assert.equal(await more.evaluate((el) => el === document.activeElement), true, 'the button keeps the focus');
+
+  // Every usual way to close a menu.
+  await page.keyboard.press('Escape');
+  assert.equal(await listed(), null, 'Escape');
+  await page.keyboard.press('Enter');
+  assert.equal((await listed()).length, 3);
+  await more.click();
+  assert.equal(await listed(), null, 'a second click');
+  await more.click();
+  await page.mouse.click(900, 600);
+  assert.equal(await listed(), null, 'a click on the page');
+
+  // Nothing is left to list once everything fits, or the overview is open.
+  await more.click();
+  await moveSearch(page, '1000px');
+  await more.waitFor({ state: 'hidden' });
+  assert.equal(await listed(), null, 'all facts fit');
+  await moveSearch(page, '640px');
+  await more.click();
+  await page.locator('.sncrm-btn-toggle').press('Enter');
+  assert.equal(await page.locator('.sncrm-body').isVisible(), true);
+  assert.equal(await listed(), null, 'the overview is open');
   assert.deepEqual(page.errors, []);
 });
 

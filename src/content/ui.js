@@ -359,13 +359,16 @@
     });
     presets.addEventListener('change', () => onPreset(presets.value));
     const facts = el('div', { className: 'sncrm-facts' });
-    // Stands in for the key facts there is no room for.
+    // Stands in for the key facts there is no room for, and lists them below.
+    // As a popover the list closes on Escape or a click elsewhere, and nothing
+    // on the page can cover it.
     const more = el('button', { className: 'sncrm-btn sncrm-more', attrs: { type: 'button', hidden: '' } });
-    more.addEventListener('click', () => onToggle(more));
+    const moreList = el('div', { className: 'sncrm-more-list', attrs: { popover: 'auto' } });
+    more.popoverTargetElement = moreList;
     const status = el('div', { className: 'sncrm-status', attrs: { role: 'status' } });
     const beside = el('div', { className: 'sncrm-beside' });
     beside.append(presets, facts, more, status);
-    header.append(copyBtn, refreshBtn, configBtn, toggleBtn, beside);
+    header.append(copyBtn, refreshBtn, configBtn, toggleBtn, beside, moreList);
 
     // `body` owns layout/scroll/chrome. `content` holds the rendered fields.
     // Rendering wipes `content` only — the resize handle (appended to `body`
@@ -379,7 +382,7 @@
     });
     body.append(content);
     panel.append(header, body);
-    return { panel, body, content, beside, presets, facts, more, status, toggleBtn };
+    return { panel, body, content, beside, presets, facts, more, moreList, status, toggleBtn };
   }
 
   /* Which field a click asks to go to. The whole card counts, except its links
@@ -407,8 +410,8 @@
 
   /* Keep everything after the buttons clear of ServiceNow's own controls.
    *
-   * Key facts that do not fit are counted in a "+2" button instead, last ones
-   * first. The layout menu and messages are limited by the stylesheet, through
+   * Key facts that do not fit move to the list of a "+2" button instead, last
+   * ones first. The layout menu and messages are limited by the stylesheet, through
    * --sncrm-room. */
   function fitBesideButtons(shell) {
     const { panel, beside, facts, more, toggleBtn } = shell;
@@ -423,17 +426,31 @@
     const all = Array.from(facts.children);
     const tooWide = () => beside.getBoundingClientRect().width > room;
     all.forEach((fact) => { fact.hidden = false; });
-    more.hidden = true;
-    if (!panel.classList.contains('is-collapsed')) return;
-    for (let shown = all.length - 1; shown >= 0 && tooWide(); shown--) {
+    // Out of the row until it is needed. Hiding it would take its focus away.
+    more.style.position = 'absolute';
+    let shown = all.length;
+    while (panel.classList.contains('is-collapsed') && shown > 0 && tooWide()) {
+      shown -= 1;
       all[shown].hidden = true;
-      const left = all.slice(shown);
       more.hidden = false;
-      more.textContent = `+${left.length}`;
-      more.title = left.map((fact) => Array.from(fact.children, (part) => part.textContent).join(': ')).join('\n');
-      more.setAttribute('aria-label', `${left.length} more key ${left.length === 1 ? 'fact' : 'facts'}`);
+      more.style.position = '';
+      more.textContent = `+${all.length - shown}`;
     }
-    if (tooWide()) more.hidden = true;
+    if (shown === all.length || tooWide()) more.hidden = true;
+    listMoreFacts(shell, all.slice(shown));
+  }
+
+  function listMoreFacts({ more, moreList }, left) {
+    more.title = left.map((fact) => Array.from(fact.children, (part) => part.textContent).join(': ')).join('\n');
+    more.setAttribute('aria-label', `${left.length} more key ${left.length === 1 ? 'fact' : 'facts'}`);
+    moreList.replaceChildren(...left.map((fact) => {
+      const copy = fact.cloneNode(true);
+      copy.hidden = false;
+      return copy;
+    }));
+    const button = more.getBoundingClientRect();
+    if (button.width) moreList.style.left = `${button.left}px`;
+    else if (moreList.hidePopover) moreList.hidePopover();
   }
 
   /* ServiceNow's search field may grow when it is used, so the element that
