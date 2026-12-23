@@ -39,6 +39,14 @@
     return JSON.parse(JSON.stringify(value));
   }
 
+  function sameSettings(a, b) {
+    return Object.keys(storage.DEFAULTS).every((key) => JSON.stringify(a[key]) === JSON.stringify(b[key]));
+  }
+
+  function discoverySignature(fields) {
+    return JSON.stringify((fields || []).map((f) => [f.key, f.label, f.group, f.renderAs, f.reason]));
+  }
+
   function buildPatch(keys) {
     const patch = {};
     for (const key of keys) patch[key] = cloneValue(current[key]);
@@ -679,6 +687,7 @@
     current.largeOriginalDescription = defaults.largeOriginalDescription;
     current.descriptionCopyFormat = defaults.descriptionCopyFormat;
     current.panelHeightPercent = defaults.panelHeightPercent;
+    current.originalDescriptionHeight = defaults.originalDescriptionHeight;
     current.debug = defaults.debug;
     current.columns = defaults.columns;
     syncSelectedFieldsFromLayout();
@@ -695,6 +704,7 @@
       'largeOriginalDescription',
       'descriptionCopyFormat',
       'panelHeightPercent',
+      'originalDescriptionHeight',
       'debug',
       'columns'
     );
@@ -726,6 +736,9 @@
     if (dirtyKeys.size > 0) {
       for (const key of dirtyKeys) next[key] = cloneValue(current[key]);
     }
+    // Our own save comes back as a change too. Redrawing for it would throw
+    // away keyboard focus after every click.
+    if (sameSettings(next, current)) return;
     current = next;
     applyDiscoveredFields(discoveredFields);
     applyCurrentToControls();
@@ -733,7 +746,10 @@
 
   discoveryStore.onChange((nextFields) => {
     if (!current) return;
+    // Every visit to a record updates "last seen"; only redraw for real changes.
+    const unchanged = discoverySignature(nextFields) === discoverySignature(discoveredFields);
     applyDiscoveredFields(nextFields);
+    if (unchanged) return;
     applyCurrentToControls();
   });
 

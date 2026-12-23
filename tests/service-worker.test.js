@@ -12,9 +12,11 @@ const manifest = JSON.parse(
 let passed = 0;
 let failed = 0;
 const pending = [];
+let queue = Promise.resolve();
 
 function test(name, fn) {
-  const run = Promise.resolve()
+  // One at a time: tests that share the event loop starve each other's timers.
+  queue = queue
     .then(fn)
     .then(() => {
       passed++;
@@ -26,7 +28,7 @@ function test(name, fn) {
       console.log(`       ${err.message}`);
       if (err.stack) console.log(err.stack.split('\n').slice(1).join('\n'));
     });
-  pending.push(run);
+  pending.push(queue);
 }
 
 function assert(condition, message) {
@@ -338,6 +340,38 @@ async function run() {
     await flush();
 
     assertEqual(sendMessageCalls, 2, 'expected committed navigations to force a fresh content-script probe');
+  });
+
+  test('installing or updating injects into opportunity tabs that are already open', async () => {
+    const executed = [];
+    const queries = [];
+    const { chrome, events } = makeChrome({
+      tabs: {
+        async query(filter) {
+          queries.push(filter);
+          return [
+            { id: 5, url: 'https://thehub.soprasteria.com/x/ssasi/crm/record/x_ssasi_crm_opportunity/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee' },
+            { id: 6, url: 'https://thehub.soprasteria.com/x/ssasi/crm/record/x_ssasi_crm_opportunity/ffffffffffffffffffffffffffffffff' }
+          ];
+        }
+      },
+      scripting: {
+        async insertCSS() {},
+        async executeScript(details) {
+          // One discarded or closed tab must not stop the others.
+          if (details.target.tabId === 5) throw new Error('No tab with id: 5');
+          executed.push(details.target.tabId);
+        }
+      }
+    });
+
+    loadServiceWorker(chrome);
+    events.runtimeOnInstalled.listeners[0]({ reason: 'update' });
+    await flush();
+    await flush();
+
+    assertEqual(JSON.stringify(queries[0].url), JSON.stringify(manifest.content_scripts[0].matches), 'expected only opportunity tabs to be queried');
+    assertEqual(executed.join(), '6', 'expected the remaining tab to be updated');
   });
 
   await Promise.all(pending);

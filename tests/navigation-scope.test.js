@@ -3,13 +3,16 @@
 const fs = require('fs');
 const path = require('path');
 const { JSDOM } = require('jsdom');
+const { installClock } = require('./helpers/page');
 
 let passed = 0;
 let failed = 0;
 const pending = [];
+let queue = Promise.resolve();
 
 function test(name, fn) {
-  const run = Promise.resolve()
+  // One at a time: tests that share the event loop starve each other's timers.
+  queue = queue
     .then(fn)
     .then(() => {
       passed++;
@@ -21,7 +24,7 @@ function test(name, fn) {
       console.log(`       ${err.message}`);
       if (err.stack) console.log(err.stack.split('\n').slice(1).join('\n'));
     });
-  pending.push(run);
+  pending.push(queue);
 }
 
 function assert(condition, message) {
@@ -66,6 +69,7 @@ function makeDom(html, url) {
 }
 
 function loadScript(window, relPath) {
+  if (relPath === 'src/content/controller.js') loadScript(window, 'src/shared/schedule.js');
   const src = fs.readFileSync(path.join(__dirname, '..', relPath), 'utf8');
   window.eval(src);
 }
@@ -585,6 +589,7 @@ async function run() {
       </body>
     `, 'https://thehub.soprasteria.com/x/ssasi/crm/record/x_ssasi_crm_opportunity/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/params/selected-tab/id%3Ddetails');
     const { window } = dom;
+    const clock = installClock(window, { idleGapMs: 1 });
 
     let renderSkeletonCalls = 0;
     let renderValueCalls = 0;
@@ -702,7 +707,7 @@ async function run() {
 
     loadScript(window, 'src/content/controller.js');
     await window.SNCRM.controller.init();
-    await delay(15);
+    await clock.tick(20);
 
     assertEqual(window.SNCRM.controller._state(), 'waiting', 'controller should keep waiting while only one probe field is visible');
     assertEqual(renderValueCalls, 0, 'values should not render from a single-field scope');
@@ -717,7 +722,7 @@ async function run() {
       </div>
     `);
 
-    await delay(30);
+    await clock.tick(15);
 
     const resolvedScope = window.SNCRM.extractors.resolveActiveRecordScope(window.document.body, probeKeys);
     assert(resolvedScope, 'expected the record scope to resolve once more fields appear');
@@ -731,7 +736,7 @@ async function run() {
       'expected all selected fields to render from the expanded record scope'
     );
 
-    window.dispatchEvent(new window.Event('beforeunload'));
+    window.dispatchEvent(new window.Event('pagehide'));
     dom.window.close();
   });
 
@@ -884,7 +889,7 @@ async function run() {
       'expected the overview to include fields revealed by auto-expanding the visible section'
     );
 
-    window.dispatchEvent(new window.Event('beforeunload'));
+    window.dispatchEvent(new window.Event('pagehide'));
     dom.window.close();
   });
 
@@ -1030,7 +1035,7 @@ async function run() {
       'expected the overview to mount from the newly visible section fields'
     );
 
-    window.dispatchEvent(new window.Event('beforeunload'));
+    window.dispatchEvent(new window.Event('pagehide'));
     dom.window.close();
   });
 
@@ -1178,7 +1183,7 @@ async function run() {
       'expected the mounted overview to refresh from the newly opened section'
     );
 
-    window.dispatchEvent(new window.Event('beforeunload'));
+    window.dispatchEvent(new window.Event('pagehide'));
     dom.window.close();
   });
 
@@ -1319,11 +1324,11 @@ async function run() {
       'expected the user to see a stable degraded-state message'
     );
 
-    window.dispatchEvent(new window.Event('beforeunload'));
+    window.dispatchEvent(new window.Event('pagehide'));
     dom.window.close();
   });
 
-  test('controller uses requestIdleCallback for hydration checks when available', async () => {
+  test('controller waits the full poll interval before asking for an idle moment', async () => {
     const dom = makeDom(`
       <body>
         <div id="record"></div>
@@ -1331,17 +1336,10 @@ async function run() {
     `, 'https://thehub.soprasteria.com/x/ssasi/crm/record/x_ssasi_crm_opportunity/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/params/selected-tab/id%3Ddetails');
     const { window } = dom;
 
-    const idleTimeouts = [];
-    let hydrationPasses = 0;
+    const clock = installClock(window, { idleGapMs: 1 });
+    const startedAt = clock.now();
+    const passes = [];
 
-    window.requestIdleCallback = (cb, options = {}) => {
-      idleTimeouts.push(options.timeout);
-      return window.setTimeout(() => cb({
-        didTimeout: false,
-        timeRemaining() { return 10; }
-      }), 0);
-    };
-    window.cancelIdleCallback = (id) => window.clearTimeout(id);
     window.chrome = {
       runtime: {
         onMessage: {
@@ -1396,8 +1394,8 @@ async function run() {
           return window.document.getElementById('record');
         },
         isHydrated() {
-          hydrationPasses += 1;
-          return hydrationPasses >= 2;
+          passes.push(clock.now() - startedAt);
+          return passes.length >= 3;
         },
         extractAll() {
           return {
@@ -1458,14 +1456,12 @@ async function run() {
 
     loadScript(window, 'src/content/controller.js');
     await window.SNCRM.controller.init();
-    await delay(25);
+    await clock.tick(30);
 
-    assert(idleTimeouts.length >= 2, 'expected hydration to schedule via requestIdleCallback more than once');
-    assertEqual(idleTimeouts[0], 0, 'expected the first hydration check to run immediately');
-    assertEqual(idleTimeouts[1], 5, 'expected follow-up hydration checks to use the configured hydration cadence');
+    assertEqual(JSON.stringify(passes), '[1,7,13]', 'expected an immediate first check, then one per 5 ms poll plus idle time');
     assertEqual(window.SNCRM.controller._state(), 'mounted', 'expected the controller to mount after hydration completes');
 
-    window.dispatchEvent(new window.Event('beforeunload'));
+    window.dispatchEvent(new window.Event('pagehide'));
     dom.window.close();
   });
 
@@ -1523,7 +1519,7 @@ async function run() {
     assert(timeoutDelays.includes(3000), 'expected mounted revalidation to schedule at 3000ms');
     assert(!timeoutDelays.includes(200), 'expected the 200ms controller URL watchdog to be removed');
 
-    window.dispatchEvent(new window.Event('beforeunload'));
+    window.dispatchEvent(new window.Event('pagehide'));
     dom.window.close();
   });
 
@@ -1599,7 +1595,7 @@ async function run() {
       'expected no observer to stay attached to document.documentElement'
     );
 
-    window.dispatchEvent(new window.Event('beforeunload'));
+    window.dispatchEvent(new window.Event('pagehide'));
     dom.window.close();
   });
 
@@ -1685,7 +1681,7 @@ async function run() {
       'expected visible revalidation ticks to resume field extraction'
     );
 
-    window.dispatchEvent(new window.Event('beforeunload'));
+    window.dispatchEvent(new window.Event('pagehide'));
     dom.window.close();
   });
 
@@ -1774,7 +1770,7 @@ async function run() {
 
     assertEqual(Array.from(timeouts.values())[0].delay, 3000, 'expected observer-driven refreshes to reset revalidation back to 3000ms');
 
-    window.dispatchEvent(new window.Event('beforeunload'));
+    window.dispatchEvent(new window.Event('pagehide'));
     dom.window.close();
   });
 
@@ -1843,7 +1839,7 @@ async function run() {
       'expected the completion retry to continue backing off while fields remain missing'
     );
 
-    window.dispatchEvent(new window.Event('beforeunload'));
+    window.dispatchEvent(new window.Event('pagehide'));
     dom.window.close();
   });
 
@@ -1892,7 +1888,7 @@ async function run() {
       'expected stable settings rerenders to reuse warm extractor caches instead of flushing them'
     );
 
-    window.dispatchEvent(new window.Event('beforeunload'));
+    window.dispatchEvent(new window.Event('pagehide'));
     dom.window.close();
   });
 
@@ -2064,7 +2060,7 @@ async function run() {
     await delay(60);
     assertEqual(extractCalls, 3, 'expected manual refresh to extract once the refreshed expansion settles');
 
-    window.dispatchEvent(new window.Event('beforeunload'));
+    window.dispatchEvent(new window.Event('pagehide'));
     dom.window.close();
   });
 
@@ -2227,7 +2223,7 @@ async function run() {
       'expected debug logging when a refresh is diff-skipped'
     );
 
-    window.dispatchEvent(new window.Event('beforeunload'));
+    window.dispatchEvent(new window.Event('pagehide'));
     dom.window.close();
   });
 
@@ -2379,7 +2375,7 @@ async function run() {
     assert(window.SNCRM.controller._state() !== 'mounted', 'controller should stay out of mounted state for stale results');
     assertEqual(panel.textContent, 'loading', 'panel should remain in loading state until the next record is ready');
 
-    window.dispatchEvent(new window.Event('beforeunload'));
+    window.dispatchEvent(new window.Event('pagehide'));
     dom.window.close();
   });
 
@@ -2409,7 +2405,7 @@ async function run() {
     assertEqual(window.document.getElementById(panelId), null, 'expected the overview panel to remain absent');
     const status = requestStatus(window);
     assertEqual(status.mounted, false, 'expected GET_STATUS.mounted to be false when only description features are active');
-    window.dispatchEvent(new window.Event('beforeunload'));
+    window.dispatchEvent(new window.Event('pagehide'));
     dom.window.close();
   });
 
@@ -2447,7 +2443,7 @@ async function run() {
     assertEqual(calls.clear, clearsBefore + 1, 'expected the enhancer state to be cleared before description-only mode takes over');
     assert(calls.apply >= 2, 'expected description-only mode to re-apply the enhancer after panel teardown');
 
-    window.dispatchEvent(new window.Event('beforeunload'));
+    window.dispatchEvent(new window.Event('pagehide'));
     dom.window.close();
   });
 
@@ -2496,7 +2492,7 @@ async function run() {
       'expected description-only mode to re-apply the enhancer after the record changes'
     );
 
-    window.dispatchEvent(new window.Event('beforeunload'));
+    window.dispatchEvent(new window.Event('pagehide'));
     dom.window.close();
   });
 
@@ -2532,7 +2528,7 @@ async function run() {
     assertEqual(window.document.getElementById(panelId), null, 'expected the panel to be removed');
     assert(calls.clear >= 1, 'expected the enhancer to be cleared when all description features are off');
 
-    window.dispatchEvent(new window.Event('beforeunload'));
+    window.dispatchEvent(new window.Event('pagehide'));
     dom.window.close();
   });
 

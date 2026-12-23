@@ -180,6 +180,10 @@
     return isDetectedKey(key) ? key.slice('detected:'.length) : '';
   }
 
+  /* Only deadlines count down. A start or creation date in the past is normal,
+   * not overdue. */
+  const DEADLINE_RE = /\b(due|deadline|close)\b/i;
+
   function createFieldMeta(field, source = 'static') {
     const serviceNowName = String(
       field.serviceNowName ||
@@ -192,13 +196,16 @@
       field.key ||
       (source === 'detected' ? detectedKeyFor(serviceNowName) : serviceNowName)
     ).trim();
+    const renderAs = field.renderAs || 'text';
     return {
       ...field,
       key,
       label,
       aliases: normalizeAliases(field.aliases, label),
       group: field.group || (source === 'detected' ? 'Detected Field Changes' : 'Other'),
-      renderAs: field.renderAs || 'text',
+      renderAs,
+      countdown: renderAs === 'date' &&
+        DEADLINE_RE.test(`${label} ${friendlyDetectedLabel(serviceNowName)}`),
       source,
       serviceNowName,
       hint: serviceNowName,

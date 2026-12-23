@@ -22,19 +22,40 @@
     return n;
   }
 
-  /* Format a pure-integer value with locale thousand separators. Returns the
-   * original string if the value isn't a clean integer (so we don't mangle
-   * text like "N/A" or already-formatted currency strings with units). */
-  function formatInteger(v) {
+  /* Group the integer part of a number with spaces and keep its decimals.
+   *
+   * Values arrive as ServiceNow displays them, so either `,` or `.` may be the
+   * decimal mark. Anything unclear is returned untouched — "1,500" could be
+   * fifteen hundred or one and a half — because showing a wrong amount is worse
+   * than showing an unformatted one. */
+  function formatNumber(v) {
     if (v == null) return '';
-    const s = String(v).trim();
-    if (!s) return s;
-    // Strip existing separators (spaces, NBSPs, commas, apostrophes, underscores).
-    const stripped = s.replace(/[\s\u00A0,'_]/g, '');
-    if (!/^-?\d+$/.test(stripped)) return s;
-    const sign = stripped.startsWith('-') ? '-' : '';
-    const digits = sign ? stripped.slice(1) : stripped;
-    return sign + digits.replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
+    const original = String(v).trim();
+    const compact = original.replace(/[\s\u00A0\u202F'_]/g, '');
+    const m = /^(-?)(\d[\d.,]*)$/.exec(compact);
+    if (!m) return original;
+    const [, sign, body] = m;
+
+    const marks = body.replace(/\d/g, '');
+    let integer = body;
+    let decimals = '';
+    if (marks) {
+      const last = marks[marks.length - 1];
+      const mixed = marks.includes(',') && marks.includes('.');
+      const at = body.lastIndexOf(last);
+      if (marks.length === 1 || mixed) {
+        const fraction = body.slice(at + 1);
+        if (!fraction || (marks.length === 1 && fraction.length === 3)) return original;
+        integer = body.slice(0, at);
+        decimals = last + fraction;
+      }
+      // What is left must be cleanly grouped, or this is not a plain number.
+      if (/[.,]/.test(integer)) {
+        if (!/^\d{1,3}(?:\.\d{3})+$/.test(integer) && !/^\d{1,3}(?:,\d{3})+$/.test(integer)) return original;
+        integer = integer.replace(/[.,]/g, '');
+      }
+    }
+    return sign + integer.replace(/\B(?=(\d{3})+(?!\d))/g, ' ') + decimals;
   }
 
   function effectiveColumnCount(requestedColumns, viewportWidth) {
@@ -130,7 +151,7 @@
     } else if (meta.renderAs === 'date') {
       const text = el('span', { className: 'sncrm-date-text', text: value });
       valueRow.append(text);
-      const parsed = self.SNCRM.dates.parseSnDate(value);
+      const parsed = meta.countdown ? self.SNCRM.dates.parseSnDate(value) : null;
       if (parsed) {
         const days = self.SNCRM.dates.daysUntil(parsed);
         const tone = self.SNCRM.dates.countdownTone(days);
@@ -158,7 +179,7 @@
       }
       valueRow.append(link);
     } else if (meta.renderAs === 'number') {
-      valueRow.textContent = formatInteger(value);
+      valueRow.textContent = formatNumber(value);
       valueRow.classList.add('sncrm-num');
     } else {
       valueRow.textContent = value;
@@ -413,13 +434,15 @@
       span,
       autoHeight: !!autoHeight,
       value: renderedValue(result),
-      badges: badgeItemsFor(meta, result)
+      badges: badgeItemsFor(meta, result),
+      // Countdown text goes stale at midnight even when the date is unchanged.
+      day: meta.countdown ? new Date().toDateString() : ''
     };
   }
 
   function sameFieldSnapshot(a, b) {
     if (!a || !b) return false;
-    if (a.span !== b.span || a.autoHeight !== b.autoHeight || a.value !== b.value) return false;
+    if (a.span !== b.span || a.autoHeight !== b.autoHeight || a.value !== b.value || a.day !== b.day) return false;
     const aBadges = a.badges || [];
     const bBadges = b.badges || [];
     if (aBadges.length !== bBadges.length) return false;
@@ -709,7 +732,20 @@
       if (onChange) onChange(next);
       e.preventDefault();
     });
-    return { setPercent: applyHeight };
+    return {
+      // Follow a height saved elsewhere without rebuilding the handle, which
+      // would drop keyboard focus mid-adjustment.
+      setPercent(pct) {
+        if (!dragging) currentPercent = applyHeight(pct);
+      },
+      detach() {
+        clearPendingHeight();
+        dragging = false;
+        document.removeEventListener('pointermove', onMove);
+        document.removeEventListener('pointerup', onUp);
+        handle.remove();
+      }
+    };
   }
 
   NS.ui = {

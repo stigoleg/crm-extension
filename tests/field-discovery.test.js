@@ -7,9 +7,11 @@ const { JSDOM } = require('jsdom');
 let passed = 0;
 let failed = 0;
 const pending = [];
+let queue = Promise.resolve();
 
 function test(name, fn) {
-  const run = Promise.resolve()
+  // One at a time: tests that share the event loop starve each other's timers.
+  queue = queue
     .then(fn)
     .then(() => {
       passed++;
@@ -21,7 +23,7 @@ function test(name, fn) {
       console.log(`       ${err.message}`);
       if (err.stack) console.log(err.stack.split('\n').slice(1).join('\n'));
     });
-  pending.push(run);
+  pending.push(queue);
 }
 
 function assert(condition, message) {
@@ -71,6 +73,7 @@ function makeDom(html, url) {
 }
 
 function loadScript(window, relPath) {
+  if (relPath === 'src/content/controller.js') loadScript(window, 'src/shared/schedule.js');
   const src = fs.readFileSync(path.join(__dirname, '..', relPath), 'utf8');
   window.eval(src);
 }
@@ -635,7 +638,7 @@ async function run() {
     assert(labels.includes('Partner Focus'), 'expected discovered fields to be available to the overview renderer on first mount');
     assert(values.includes('Cloud'), 'expected the discovered field value to render from the live page');
 
-    window.dispatchEvent(new window.Event('beforeunload'));
+    window.dispatchEvent(new window.Event('pagehide'));
     dom.window.close();
   });
 
@@ -837,7 +840,7 @@ async function run() {
 
     assertEqual(renderValueCalls, 1, 'expected local discovery metadata changes to avoid rerendering when no detected field is selected');
 
-    window.dispatchEvent(new window.Event('beforeunload'));
+    window.dispatchEvent(new window.Event('pagehide'));
     dom.window.close();
   });
 

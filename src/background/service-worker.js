@@ -172,8 +172,20 @@ chrome.webNavigation.onHistoryStateUpdated.addListener(({ tabId, frameId, url: n
   injectContentScript(tabId, nextUrl);
 });
 
+/* Tabs that were open during an install or update run no content script, or one
+ * cut off from the extension. Bring them up to date without a page reload. */
+async function injectIntoOpenTabs() {
+  const matches = Array.isArray(CONTENT_SCRIPT_ENTRY.matches) ? CONTENT_SCRIPT_ENTRY.matches : [];
+  if (!matches.length) return;
+  const tabs = await chrome.tabs.query({ url: matches });
+  await Promise.all(tabs.map((tab) => {
+    updateBadgeForTab(tab.id, tab.url);
+    return injectContentScript(tab.id, tab.url);
+  }));
+}
+
 chrome.runtime.onInstalled.addListener(() => {
-  swLog.info('installed');
+  injectIntoOpenTabs().catch((e) => swLog.warn('could not update open tabs', e));
 });
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
@@ -188,8 +200,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
 
   if (msg.type === MSG.GET_STATUS) {
-    (async () => {
-      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    chrome.tabs.query({ active: true, currentWindow: true }).then(([tab]) => {
       const tabUrl = tab && tab.url;
       sendResponse({
         ok: true,
@@ -197,7 +208,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         url: tabUrl || '',
         supported: url.isSupportedUrl(tabUrl || '')
       });
-    })();
+    }).catch((e) => sendResponse({ ok: false, error: String(e && e.message || e) }));
     return true;
   }
   return undefined;

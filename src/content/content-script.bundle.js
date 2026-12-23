@@ -94,6 +94,52 @@
   NS.url = { isSupportedUrl, extractRecordId };
 })(typeof self !== 'undefined' ? self : globalThis);
 
+/* src/shared/schedule.js */
+(function (root) {
+  'use strict';
+  const NS = (root.SNCRM = root.SNCRM || {});
+
+  /* How long the browser may hold back a due task while it is busy. */
+  const IDLE_GRACE_MS = 200;
+
+  /* Run `fn` once at least `delay` ms have passed, at the next idle moment.
+   *
+   * `requestIdleCallback(fn, { timeout })` alone is not a delay: `timeout` is
+   * only the longest the browser may wait, so on a quiet page the callback runs
+   * within milliseconds. The delay has to come from a timer first. */
+  function whenIdleAfter(fn, delay = 0) {
+    const wait = Math.max(0, Number(delay) || 0);
+    const hasIdle = typeof root.requestIdleCallback === 'function';
+    let timer = null;
+    let idle = null;
+
+    const run = () => {
+      timer = null;
+      idle = null;
+      fn();
+    };
+    const waitForIdle = () => {
+      timer = null;
+      if (!hasIdle) { run(); return; }
+      idle = root.requestIdleCallback(run, { timeout: IDLE_GRACE_MS });
+    };
+
+    if (wait > 0 || !hasIdle) timer = root.setTimeout(waitForIdle, wait);
+    else waitForIdle();
+
+    return {
+      cancel() {
+        if (timer != null) root.clearTimeout(timer);
+        if (idle != null && typeof root.cancelIdleCallback === 'function') root.cancelIdleCallback(idle);
+        timer = null;
+        idle = null;
+      }
+    };
+  }
+
+  NS.schedule = { whenIdleAfter };
+})(typeof self !== 'undefined' ? self : globalThis);
+
 /* src/shared/storage.js */
 (function (root) {
   'use strict';
@@ -681,46 +727,79 @@
       .replace(/'/g, '&#39;');
   }
 
+  /* Works on raw and on already escaped input: escaping never changes the
+   * characters that decide the scheme or host. A backslash counts as a slash
+   * because browsers treat `/\host` like `//host`. */
   function safeHref(raw) {
     const href = String(raw || '').trim();
     if (/^(https?:|mailto:)/i.test(href)) return href;
-    if (/^\/(?!\/)/.test(href)) return href;
+    if (/^\/(?![/\\])/.test(href)) return href;
     return '#';
   }
 
-  function renderInline(s) {
-    // Inline code first so its contents are protected from further rewriting.
-    const codeSlots = [];
-    s = s.replace(/`([^`]+)`/g, (_, c) => {
-      codeSlots.push(`<code>${c}</code>`);
-      return `\u0000CODE${codeSlots.length - 1}\u0000`;
-    });
+  /* `href` must already be HTML-escaped, which all source text is. */
+  function anchor(href, html) {
+    return `<a href="${href}" target="_blank" rel="noopener noreferrer">${html}</a>`;
+  }
+
+  function countOf(text, ch) {
+    return text.split(ch).length - 1;
+  }
+
+  /* Split a bare URL from the punctuation that merely follows it in a sentence.
+   * Closing brackets stay when the URL itself opened them. */
+  function splitUrlTail(raw) {
+    // Escaped angle brackets and quotes end a URL.
+    let url = raw.split(/&(?:lt|gt|quot|#39);/)[0];
+    for (;;) {
+      if (/[.,:!?*~]$/.test(url)) url = url.slice(0, -1);
+      else if (/;$/.test(url) && !/&[a-z0-9#]+;$/i.test(url)) url = url.slice(0, -1);
+      else if (/\)$/.test(url) && countOf(url, ')') > countOf(url, '(')) url = url.slice(0, -1);
+      else break;
+    }
+    return { url, tail: raw.slice(url.length) };
+  }
+
+  // Order matters: handle strong (**) before em (*).
+  function renderEmphasis(s) {
+    return s
+      .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
+      .replace(/__([^_\n]+)__/g, '<strong>$1</strong>')
+      .replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>')
+      .replace(/(^|[^_\w])_([^_\n]+)_/g, '$1<em>$2</em>')
+      .replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
+  }
+
+  function renderInline(source) {
+    /* Finished HTML is parked in slots and swapped in at the end, so later
+     * rules can never rewrite a URL, an attribute or code. NUL marks a slot and
+     * is stripped from the source first. */
+    const slots = [];
+    const hold = (html) => `\u0000${slots.push(html) - 1}\u0000`;
+    const release = (text) => text.replace(/\u0000(\d+)\u0000/g, (_, i) => release(slots[Number(i)]));
+
+    let s = source.replace(/\u0000/g, '');
+    s = s.replace(/`([^`]+)`/g, (_, code) => hold(`<code>${code}</code>`));
 
     // Links: [text](url)
-    s = s.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (_, text, url) => {
-      return `<a href="${escapeHtml(safeHref(url))}" target="_blank" rel="noopener noreferrer">${text}</a>`;
+    s = s.replace(/\[([^\]]+)\]\(([^)\s\u0000]+)(?:\s+&quot;.*?&quot;)?\)/g, (_, text, url) => (
+      hold(anchor(safeHref(url), renderEmphasis(text)))
+    ));
+
+    // Bare URLs
+    s = s.replace(/(^|[\s(]|&lt;|&quot;)(https?:\/\/[^\s<\u0000]+)/g, (_, before, raw) => {
+      const { url, tail } = splitUrlTail(raw);
+      return before + hold(anchor(url, url)) + tail;
     });
 
-    // Autolinks (bare URLs)
-    s = s.replace(/(^|\s)(https?:\/\/[^\s<]+)/g, (_, pre, url) => {
-      return `${pre}<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${url}</a>`;
-    });
-
-    // Bold, italic, strikethrough. Order matters: handle strong (**) before em (*).
-    s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
-    s = s.replace(/__([^_\n]+)__/g, '<strong>$1</strong>');
-    s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
-    s = s.replace(/(^|[^_\w])_([^_\n]+)_/g, '$1<em>$2</em>');
-    s = s.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
+    s = renderEmphasis(s);
 
     // Preserve every newline inside a paragraph as a hard break. ServiceNow
-     // text fields are free-form — users write one thought per line and
-     // expect those lines to stay distinct.
+    // text fields are free-form — users write one thought per line and
+    // expect those lines to stay distinct.
     s = s.replace(/\n/g, '<br>\n');
 
-    // Restore inline code placeholders.
-    s = s.replace(/\u0000CODE(\d+)\u0000/g, (_, i) => codeSlots[Number(i)]);
-    return s;
+    return release(s);
   }
 
   /* Collect list items starting at `start`. `markerRe` matches the current
@@ -1009,37 +1088,36 @@
   'use strict';
   const NS = (root.SNCRM = root.SNCRM || {});
 
+  /* `new Date(2026, 1, 31)` silently becomes 3 March, so check that every part
+   * survived. */
+  function strictDate(y, mo, d, hh, mm, ss) {
+    const parts = [y, mo, d, hh || 0, mm || 0, ss || 0].map(Number);
+    const [year, month, day, hour, minute, second] = parts;
+    const date = new Date(year, month - 1, day, hour, minute, second);
+    const same = date.getFullYear() === year &&
+      date.getMonth() === month - 1 &&
+      date.getDate() === day &&
+      hour < 24 && minute < 60 && second < 60;
+    return same ? date : null;
+  }
+
   /* Parse common ServiceNow date formats. Handles:
    *   - DD.MM.YYYY            (e.g. 30.04.2026)
    *   - DD.MM.YYYY HH:MM[:SS] (e.g. 16.04.2026 14:00:00)
    *   - DD/MM/YYYY            (locale variant)
    *   - YYYY-MM-DD[ HH:MM:SS] (ISO-ish)
-   * Returns a Date in local time, or null if unparseable. */
+   * Returns a Date in local time, or null if unparseable or not a real date. */
   function parseSnDate(value) {
     if (!value || typeof value !== 'string') return null;
     const s = value.trim();
 
     // DD.MM.YYYY [HH:MM[:SS]] or DD/MM/YYYY [HH:MM[:SS]]
     let m = /^(\d{1,2})[./-](\d{1,2})[./-](\d{4})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?$/.exec(s);
-    if (m) {
-      const [, d, mo, y, hh, mm, ss] = m;
-      const date = new Date(
-        Number(y), Number(mo) - 1, Number(d),
-        Number(hh || 0), Number(mm || 0), Number(ss || 0)
-      );
-      return isNaN(date.getTime()) ? null : date;
-    }
+    if (m) return strictDate(m[3], m[2], m[1], m[4], m[5], m[6]);
 
     // YYYY-MM-DD [HH:MM:SS]
     m = /^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?$/.exec(s);
-    if (m) {
-      const [, y, mo, d, hh, mm, ss] = m;
-      const date = new Date(
-        Number(y), Number(mo) - 1, Number(d),
-        Number(hh || 0), Number(mm || 0), Number(ss || 0)
-      );
-      return isNaN(date.getTime()) ? null : date;
-    }
+    if (m) return strictDate(m[1], m[2], m[3], m[4], m[5], m[6]);
     return null;
   }
 
@@ -1261,6 +1339,10 @@
     return isDetectedKey(key) ? key.slice('detected:'.length) : '';
   }
 
+  /* Only deadlines count down. A start or creation date in the past is normal,
+   * not overdue. */
+  const DEADLINE_RE = /\b(due|deadline|close)\b/i;
+
   function createFieldMeta(field, source = 'static') {
     const serviceNowName = String(
       field.serviceNowName ||
@@ -1273,13 +1355,16 @@
       field.key ||
       (source === 'detected' ? detectedKeyFor(serviceNowName) : serviceNowName)
     ).trim();
+    const renderAs = field.renderAs || 'text';
     return {
       ...field,
       key,
       label,
       aliases: normalizeAliases(field.aliases, label),
       group: field.group || (source === 'detected' ? 'Detected Field Changes' : 'Other'),
-      renderAs: field.renderAs || 'text',
+      renderAs,
+      countdown: renderAs === 'date' &&
+        DEADLINE_RE.test(`${label} ${friendlyDetectedLabel(serviceNowName)}`),
       source,
       serviceNowName,
       hint: serviceNowName,
@@ -1708,7 +1793,7 @@
   }
 
   function pushTextPart(out, seen, value) {
-    const text = textOf(value);
+    const text = typeof value === 'string' ? normalizeText(value) : textOf(value);
     const normalized = normalizeText(text);
     if (!normalized || seen.has(normalized)) return;
     seen.add(normalized);
@@ -2433,6 +2518,14 @@
     return candidates.includes(norm);
   }
 
+  /* Keep separate pills separate: joining them loses the boundaries as soon as
+   * a name contains a comma. */
+  function foundResult(key, hit, source) {
+    const result = { key, found: true, value: hit.value, source };
+    if (Array.isArray(hit.badges) && hit.badges.length) result.badges = hit.badges;
+    return result;
+  }
+
   function extractField(rootEl, key, context = extractionContextFor(rootEl)) {
     const field = byKey[key];
     if (!field) return { key, found: false, value: '', source: 'unknown-key' };
@@ -2445,7 +2538,7 @@
           continue;
         }
         log.debug(`found ${key} via ${hit.source}`);
-        return { key, found: true, value: hit.value, source: hit.source };
+        return foundResult(key, hit, hit.source);
       } catch (e) {
         log.debug(`strategy threw for ${key}`, e && e.message);
       }
@@ -2459,7 +2552,7 @@
           if (!hit || !hit.value) continue;
           if (looksLikeOwnLabel(field, hit.value)) continue;
           log.debug(`found ${key} via body fallback ${hit.source}`);
-          return { key, found: true, value: hit.value, source: `body-fallback:${hit.source}` };
+          return foundResult(key, hit, `body-fallback:${hit.source}`);
         } catch (e) {
           log.debug(`body fallback strategy threw for ${key}`, e && e.message);
         }
@@ -2586,8 +2679,11 @@
   // mounts are removed even across shadow roots, which document.querySelector
   // cannot see.
   const mountedCopyRows = new Set();
-  let activeResizeObserver = null;
   let preferredEditorHeight = null;
+  // Stored height seen by the last apply(), to tell a change made elsewhere
+  // (settings page, another tab) from our own not-yet-saved adjustment.
+  let lastStoredHeight = null;
+  let stopNativeResizeWatch = null;
   let saveHeightTimer = null;
   let dragState = null;
   let dragFrameHandle = null;
@@ -3019,14 +3115,9 @@
   function normalizeMode(settings) {
     const storedHeight = normalizeStoredHeight(settings && settings.originalDescriptionHeight);
     const stylingEnabled = Boolean(settings && settings.enhanceOriginalDescription === true);
-    const sizingEnabled = Boolean(settings && (settings.largeOriginalDescription === true || storedHeight != null));
-    return {
-      active: Boolean(settings && (stylingEnabled || sizingEnabled)),
-      stylingEnabled,
-      sizingEnabled,
-      isLarge: Boolean(settings && settings.largeOriginalDescription === true),
-      storedHeight
-    };
+    const isLarge = Boolean(settings && settings.largeOriginalDescription === true);
+    // A stored height adjusts an enhanced field; it never switches one on.
+    return { active: stylingEnabled || isLarge, stylingEnabled, isLarge, storedHeight };
   }
 
   function sameMode(a, b) {
@@ -3034,7 +3125,6 @@
       a &&
       b &&
       a.stylingEnabled === b.stylingEnabled &&
-      a.sizingEnabled === b.sizingEnabled &&
       a.isLarge === b.isLarge
     );
   }
@@ -3187,6 +3277,53 @@
     persistHeightDebounced(clamped);
   }
 
+  /* Forget the chosen height and size the field from its content again. */
+  function resetToAutomaticHeight() {
+    if (saveHeightTimer) { clearTimeout(saveHeightTimer); saveHeightTimer = null; }
+    preferredEditorHeight = null;
+    if (activeTarget && activeMode) applyLayoutStyles(activeTarget, activeMode);
+    storage.set({ originalDescriptionHeight: null }).catch(() => {
+      log.debug('failed to clear original description height');
+    });
+  }
+
+  /* The browser's own resize corner reports nothing but size changes, and
+   * ServiceNow, window resizes and the first observer callback change the size
+   * too. Only a size change while the pointer is held on the field is the
+   * user's choice. */
+  function watchNativeResize(editorEl) {
+    if (typeof ResizeObserver === 'undefined') return () => {};
+    const view = editorEl.ownerDocument.defaultView || root;
+    let held = false;
+    let startHeight = 0;
+    const measure = (entry) => inlineHeightOf(editorEl) || resizeObserverHeight(entry, editorEl);
+    const onDown = () => {
+      held = true;
+      startHeight = measure();
+    };
+    const onUp = () => {
+      if (!held) return;
+      held = false;
+      const height = measure();
+      if (height >= MIN_RESIZE_EDITOR_HEIGHT && height !== startHeight) commitHeight(height);
+    };
+    const observer = new ResizeObserver((entries) => {
+      if (!held || !activeTarget || activeTarget.editorEl !== editorEl) return;
+      const height = measure(entries && entries[0]);
+      if (height >= MIN_RESIZE_EDITOR_HEIGHT && height !== startHeight) commitHeight(height);
+    });
+    observer.observe(editorEl);
+    editorEl.addEventListener('pointerdown', onDown);
+    view.addEventListener('pointerup', onUp, true);
+    view.addEventListener('pointercancel', onUp, true);
+    return () => {
+      observer.disconnect();
+      editorEl.removeEventListener('pointerdown', onDown);
+      view.removeEventListener('pointerup', onUp, true);
+      view.removeEventListener('pointercancel', onUp, true);
+    };
+  }
+
   function setLiveHeight(nextHeight) {
     const clamped = clampHeight(nextHeight);
     if (activeTarget) {
@@ -3226,11 +3363,13 @@
     if (dragState.pointerId !== undefined && event.pointerId !== dragState.pointerId) return;
     const delta = event.clientY - dragState.startY;
     const finalHeight = clampHeight(dragState.startHeight + delta);
+    const moved = delta !== 0;
     try { activeHandle.releasePointerCapture(dragState.pointerId); } catch (_) {}
     activeHandle.classList.remove('is-dragging');
     dragState = null;
     clearPendingDragHeight();
-    commitHeight(finalHeight);
+    // A plain click, or half of a double-click, is not a resize.
+    if (moved) commitHeight(finalHeight);
   }
 
   function onHandleKeyDown(event) {
@@ -3257,12 +3396,14 @@
     handle.setAttribute('aria-orientation', 'horizontal');
     handle.setAttribute('aria-label', 'Resize Description field');
     handle.setAttribute('tabindex', '0');
+    handle.setAttribute('title', 'Drag to resize. Double-click for automatic height.');
     row.appendChild(handle);
     handle.addEventListener('pointerdown', onHandlePointerDown);
     handle.addEventListener('pointermove', onHandlePointerMove);
     handle.addEventListener('pointerup', onHandlePointerEnd);
     handle.addEventListener('pointercancel', onHandlePointerEnd);
     handle.addEventListener('keydown', onHandleKeyDown);
+    handle.addEventListener('dblclick', resetToAutomaticHeight);
     return { row, handle };
   }
 
@@ -3376,7 +3517,7 @@
     removeAllMountedCopyRows();
     // Belt-and-braces: sweep any stragglers from earlier bundle instances that
     // are still in the document's light DOM.
-    for (const stray of document.querySelectorAll('.' + COPY_ROW_CLASS)) {
+    for (const stray of document.querySelectorAll(`.${COPY_ROW_CLASS}, .${RESIZE_ROW_CLASS}`)) {
       stray.remove();
     }
     activeCopyRow = null;
@@ -3385,9 +3526,9 @@
 
   function clear() {
     flushPendingHeightSave();
-    if (activeResizeObserver) {
-      activeResizeObserver.disconnect();
-      activeResizeObserver = null;
+    if (stopNativeResizeWatch) {
+      stopNativeResizeWatch();
+      stopNativeResizeWatch = null;
     }
     removeHandle();
     removeCopyButton();
@@ -3427,10 +3568,11 @@
     const sameTarget = activeTarget && activeTarget.editorEl === target.editorEl;
     if (!sameTarget || !sameMode(activeMode, mode)) clear();
 
-    // Stored value wins on initial apply for this session. Once preferred is
-    // set (from storage OR from a completed handle interaction), it stays.
-    if (mode.storedHeight != null || preferredEditorHeight == null) {
+    // Follow the stored height when it changes, including back to automatic.
+    // Otherwise keep this session's height, which may not be saved yet.
+    if (mode.storedHeight !== lastStoredHeight && !saveHeightTimer) {
       preferredEditorHeight = mode.storedHeight;
+      lastStoredHeight = mode.storedHeight;
     }
 
     const { editorEl, shadowRoot } = target;
@@ -3459,26 +3601,7 @@
 
     if (!activeCopyButton) mountCopyButton(target);
 
-    // Observe native resize-corner drags. Height is set without !important so
-    // the browser's own resize drag can update element.style.height freely.
-    // When the ResizeObserver fires we treat any height change as the new user
-    // preference and persist it — the custom-handle and keyboard paths also
-    // call commitHeight which calls persistHeightDebounced, so all resize
-    // mechanisms converge on the same persistence path.
-    if (!activeResizeObserver && typeof ResizeObserver !== 'undefined' && target.editorEl) {
-      const observed = target.editorEl;
-      const ro = new ResizeObserver((entries) => {
-        if (!activeTarget || activeTarget.editorEl !== observed) { ro.disconnect(); return; }
-        const h = resizeObserverHeight(entries && entries[0], observed);
-        if (h >= MIN_RESIZE_EDITOR_HEIGHT) {
-          // commitHeight syncs preferredEditorHeight, editorEl height,
-          // surfaceEl min-height, and debounce-persists in one place.
-          commitHeight(h);
-        }
-      });
-      ro.observe(observed);
-      activeResizeObserver = ro;
-    }
+    if (!stopNativeResizeWatch) stopNativeResizeWatch = watchNativeResize(editorEl);
 
     log.debug('enhanced original description field', {
       large: mode.isLarge,
@@ -3517,19 +3640,40 @@
     return n;
   }
 
-  /* Format a pure-integer value with locale thousand separators. Returns the
-   * original string if the value isn't a clean integer (so we don't mangle
-   * text like "N/A" or already-formatted currency strings with units). */
-  function formatInteger(v) {
+  /* Group the integer part of a number with spaces and keep its decimals.
+   *
+   * Values arrive as ServiceNow displays them, so either `,` or `.` may be the
+   * decimal mark. Anything unclear is returned untouched — "1,500" could be
+   * fifteen hundred or one and a half — because showing a wrong amount is worse
+   * than showing an unformatted one. */
+  function formatNumber(v) {
     if (v == null) return '';
-    const s = String(v).trim();
-    if (!s) return s;
-    // Strip existing separators (spaces, NBSPs, commas, apostrophes, underscores).
-    const stripped = s.replace(/[\s\u00A0,'_]/g, '');
-    if (!/^-?\d+$/.test(stripped)) return s;
-    const sign = stripped.startsWith('-') ? '-' : '';
-    const digits = sign ? stripped.slice(1) : stripped;
-    return sign + digits.replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
+    const original = String(v).trim();
+    const compact = original.replace(/[\s\u00A0\u202F'_]/g, '');
+    const m = /^(-?)(\d[\d.,]*)$/.exec(compact);
+    if (!m) return original;
+    const [, sign, body] = m;
+
+    const marks = body.replace(/\d/g, '');
+    let integer = body;
+    let decimals = '';
+    if (marks) {
+      const last = marks[marks.length - 1];
+      const mixed = marks.includes(',') && marks.includes('.');
+      const at = body.lastIndexOf(last);
+      if (marks.length === 1 || mixed) {
+        const fraction = body.slice(at + 1);
+        if (!fraction || (marks.length === 1 && fraction.length === 3)) return original;
+        integer = body.slice(0, at);
+        decimals = last + fraction;
+      }
+      // What is left must be cleanly grouped, or this is not a plain number.
+      if (/[.,]/.test(integer)) {
+        if (!/^\d{1,3}(?:\.\d{3})+$/.test(integer) && !/^\d{1,3}(?:,\d{3})+$/.test(integer)) return original;
+        integer = integer.replace(/[.,]/g, '');
+      }
+    }
+    return sign + integer.replace(/\B(?=(\d{3})+(?!\d))/g, ' ') + decimals;
   }
 
   function effectiveColumnCount(requestedColumns, viewportWidth) {
@@ -3625,7 +3769,7 @@
     } else if (meta.renderAs === 'date') {
       const text = el('span', { className: 'sncrm-date-text', text: value });
       valueRow.append(text);
-      const parsed = self.SNCRM.dates.parseSnDate(value);
+      const parsed = meta.countdown ? self.SNCRM.dates.parseSnDate(value) : null;
       if (parsed) {
         const days = self.SNCRM.dates.daysUntil(parsed);
         const tone = self.SNCRM.dates.countdownTone(days);
@@ -3653,7 +3797,7 @@
       }
       valueRow.append(link);
     } else if (meta.renderAs === 'number') {
-      valueRow.textContent = formatInteger(value);
+      valueRow.textContent = formatNumber(value);
       valueRow.classList.add('sncrm-num');
     } else {
       valueRow.textContent = value;
@@ -3908,13 +4052,15 @@
       span,
       autoHeight: !!autoHeight,
       value: renderedValue(result),
-      badges: badgeItemsFor(meta, result)
+      badges: badgeItemsFor(meta, result),
+      // Countdown text goes stale at midnight even when the date is unchanged.
+      day: meta.countdown ? new Date().toDateString() : ''
     };
   }
 
   function sameFieldSnapshot(a, b) {
     if (!a || !b) return false;
-    if (a.span !== b.span || a.autoHeight !== b.autoHeight || a.value !== b.value) return false;
+    if (a.span !== b.span || a.autoHeight !== b.autoHeight || a.value !== b.value || a.day !== b.day) return false;
     const aBadges = a.badges || [];
     const bBadges = b.badges || [];
     if (aBadges.length !== bBadges.length) return false;
@@ -4204,7 +4350,20 @@
       if (onChange) onChange(next);
       e.preventDefault();
     });
-    return { setPercent: applyHeight };
+    return {
+      // Follow a height saved elsewhere without rebuilding the handle, which
+      // would drop keyboard focus mid-adjustment.
+      setPercent(pct) {
+        if (!dragging) currentPercent = applyHeight(pct);
+      },
+      detach() {
+        clearPendingHeight();
+        dragging = false;
+        document.removeEventListener('pointermove', onMove);
+        document.removeEventListener('pointerup', onUp);
+        handle.remove();
+      }
+    };
   }
 
   NS.ui = {
@@ -4335,8 +4494,11 @@
     CONFIGURED_HYDRATION_BACKOFF_MS || Math.max(HYDRATION_POLL_MS * 10, 5000);
   const REVALIDATE_BASE_MS = 3000;
   const REVALIDATE_MAX_MS = 30000;
+  // Longest a stream of page changes may hold back a refresh.
+  const REFRESH_MAX_WAIT_MS = 2000;
   const COMPLETION_POLL_MAX_MS = Math.max(HYDRATION_POLL_MS, 5000);
   const { isSupportedUrl, extractRecordId } = NS.url;
+  const { whenIdleAfter } = NS.schedule;
   const storage = NS.storage;
   const discoveryStore = NS.discoveryStore || {
     async get() { return []; },
@@ -4374,6 +4536,9 @@
   const APP_ROOT_SELECTOR = '[app-id][macroponent-namespace]';
   const SECTION_HEADER_SELECTOR = 'span.sn-section-header.collapsable';
   const SECTION_EXPANSION_SETTLE_MS = 50;
+  // DOM events reach every content script instance on the page, including one
+  // orphaned when the extension was reloaded or updated.
+  const TAKEOVER_EVENT = 'sncrm:takeover';
 
   /* State machine:
    *   IDLE → WAITING (no panel, looking for hydration)
@@ -4404,11 +4569,8 @@
   let rerenderAttributeObserverRoot = null;
   let bodyObserver = null;
   let hydrationDeadline = 0;
-  let hydrationCheckHandle = null;
-  let hydrationCheckMode = '';
-  let hydrationCheckDelay = Number.POSITIVE_INFINITY;
-  let refreshDebounceTimer = null;
-  let refreshDebounceMode = '';
+  let hydrationCheck = null;        // { task, dueAt }
+  let pendingRefresh = null;        // { cancel, firstRequestedAt, immediate, resetSectionExpansion }
   let unsubscribeStorage = null;
   let unsubscribeDiscovery = null;
   let stopNavigation = null;
@@ -4421,8 +4583,7 @@
   let descriptionOnlyActive = false;
   let descriptionOnlyObserver = null;
   let descriptionOnlyObserverRoot = null;
-  let descriptionOnlyRetryTimer = null;
-  let descriptionOnlyRetryMode = '';
+  let descriptionOnlyRetry = null;
   let extractorCacheDirty = true;
   let sectionsExpandedForRecord = null;
   let sectionsExpandedScope = null;
@@ -4431,8 +4592,7 @@
   let sectionExpansionTimer = null;
   let waitingSectionExpansionRecord = null;
   let discoveryFields = [];
-  let discoveryScanHandle = null;
-  let discoveryScanMode = '';
+  let discoveryScan = null;
   let pendingDiscoveryScanKey = '';
   let lastDiscoveryScanKey = '';
   let nextScopeDiscoveryId = 0;
@@ -4443,12 +4603,7 @@
   }
 
   function isDescriptionFeatureEnabled(s) {
-    if (!s) return false;
-    if (s.enhanceOriginalDescription === true) return true;
-    if (s.largeOriginalDescription === true) return true;
-    const h = s.originalDescriptionHeight;
-    if (typeof h === 'number' && Number.isFinite(h) && h >= 120) return true;
-    return false;
+    return Boolean(s && (s.enhanceOriginalDescription === true || s.largeOriginalDescription === true));
   }
 
   function setState(next) {
@@ -4566,14 +4721,8 @@
   }
 
   function cancelScheduledDiscoveryScan() {
-    if (discoveryScanHandle == null) return;
-    if (discoveryScanMode === 'idle' && typeof root.cancelIdleCallback === 'function') {
-      root.cancelIdleCallback(discoveryScanHandle);
-    } else {
-      clearTimeout(discoveryScanHandle);
-    }
-    discoveryScanHandle = null;
-    discoveryScanMode = '';
+    if (discoveryScan) discoveryScan.cancel();
+    discoveryScan = null;
     pendingDiscoveryScanKey = '';
   }
 
@@ -4608,25 +4757,13 @@
   }
 
   function clearScheduledRefresh() {
-    if (refreshDebounceTimer == null) return;
-    if (refreshDebounceMode === 'idle' && typeof root.cancelIdleCallback === 'function') {
-      root.cancelIdleCallback(refreshDebounceTimer);
-    } else {
-      clearTimeout(refreshDebounceTimer);
-    }
-    refreshDebounceTimer = null;
-    refreshDebounceMode = '';
+    if (pendingRefresh) pendingRefresh.cancel();
+    pendingRefresh = null;
   }
 
   function clearDescriptionOnlyRetry() {
-    if (descriptionOnlyRetryTimer == null) return;
-    if (descriptionOnlyRetryMode === 'idle' && typeof root.cancelIdleCallback === 'function') {
-      root.cancelIdleCallback(descriptionOnlyRetryTimer);
-    } else {
-      clearTimeout(descriptionOnlyRetryTimer);
-    }
-    descriptionOnlyRetryTimer = null;
-    descriptionOnlyRetryMode = '';
+    if (descriptionOnlyRetry) descriptionOnlyRetry.cancel();
+    descriptionOnlyRetry = null;
   }
 
   function markExtractorCacheDirty() {
@@ -4641,20 +4778,11 @@
   }
 
   function scheduleDescriptionOnlyPass(delay = MOUNT_DEBOUNCE_MS) {
-    if (!descriptionOnlyActive || descriptionOnlyRetryTimer != null) return;
-    const nextDelay = Math.max(0, delay);
-    const run = () => {
-      descriptionOnlyRetryTimer = null;
-      descriptionOnlyRetryMode = '';
+    if (!descriptionOnlyActive || descriptionOnlyRetry) return;
+    descriptionOnlyRetry = whenIdleAfter(() => {
+      descriptionOnlyRetry = null;
       runDescriptionOnlyPass();
-    };
-    if (typeof root.requestIdleCallback === 'function') {
-      descriptionOnlyRetryMode = 'idle';
-      descriptionOnlyRetryTimer = root.requestIdleCallback(run, { timeout: nextDelay });
-      return;
-    }
-    descriptionOnlyRetryMode = 'timeout';
-    descriptionOnlyRetryTimer = setTimeout(run, nextDelay);
+    }, delay);
   }
 
   function isRecordOutsidePanel(record, panel) {
@@ -4777,15 +4905,14 @@
     rerenderObserverRoot = null;
     rerenderAttributeObserverRoot = null;
     clearScheduledRefresh();
-    if (completionTimer) { clearTimeout(completionTimer); completionTimer = null; }
-    if (heightSaveTimer) { clearTimeout(heightSaveTimer); heightSaveTimer = null; }
+    resetCompletionPoll();
+    flushHeightSave();
     stopRevalidateTimer();
     ui.remove();
     lastResultsKey = '';
     lastResponsiveColumns = null;
-    completionDeadline = 0;
-    completionPollDelay = HYDRATION_POLL_MS;
     cachedShell = null;
+    resizeControl = null;
     setState(S.IDLE);
   }
 
@@ -4807,7 +4934,44 @@
     lastScopeLogKey = '';
   }
 
+  /* Stop for good: the page is unloading, or a newer instance of the extension
+   * has taken over and this one can no longer reach the browser's APIs. */
+  function shutdown() {
+    // Once the extension is gone, touching `chrome.*` throws. That must not
+    // keep the cleanup of the page itself from running.
+    for (const release of [
+      unsubscribeStorage,
+      unsubscribeDiscovery,
+      () => chrome.runtime.onMessage.removeListener(onRuntimeMessage)
+    ]) {
+      try { if (release) release(); } catch { /* already disconnected */ }
+    }
+    unsubscribeStorage = null;
+    unsubscribeDiscovery = null;
+    if (stopNavigation) { stopNavigation(); stopNavigation = null; }
+    if (visibilityHandler) {
+      document.removeEventListener('visibilitychange', visibilityHandler);
+      window.removeEventListener('focus', visibilityHandler);
+      visibilityHandler = null;
+    }
+    if (resizeHandler) {
+      window.removeEventListener('resize', resizeHandler);
+      resizeHandler = null;
+    }
+    window.removeEventListener('pagehide', onPageHide);
+    document.removeEventListener(TAKEOVER_EVENT, shutdown);
+    cancelScheduledDiscoveryScan();
+    tearDown('shutdown');
+    settings = null;
+  }
+
+  function onPageHide(event) {
+    // A page kept for back/forward navigation is frozen and may come back.
+    if (!event.persisted) shutdown();
+  }
+
   async function init() {
+    document.dispatchEvent(new CustomEvent(TAKEOVER_EVENT));
     const [initialSettings, initialDiscoveries] = await Promise.all([
       storage.get(),
       discoveryStore.get()
@@ -4829,6 +4993,9 @@
       log.debug('settings changed', settings);
       if (prevDebug !== settings.debug) log.info('debug toggled', settings.debug);
       evaluate();
+      if (cachedShell && state !== S.IDLE) applyPanelChrome();
+      // Newly selected fields may still be loading, so allow a fresh window.
+      resetCompletionPoll();
       if (state === S.MOUNTED) rerenderValues();
       else if (descriptionOnlyActive) runDescriptionOnlyPass();
     });
@@ -4841,22 +5008,10 @@
       if (state === S.MOUNTED) rerenderValues();
     });
 
-    window.addEventListener('beforeunload', () => {
-      if (unsubscribeStorage) unsubscribeStorage();
-      if (unsubscribeDiscovery) unsubscribeDiscovery();
-      if (stopNavigation) { stopNavigation(); stopNavigation = null; }
-      if (visibilityHandler) {
-        document.removeEventListener('visibilitychange', visibilityHandler);
-        window.removeEventListener('focus', visibilityHandler);
-        visibilityHandler = null;
-      }
-      if (resizeHandler) {
-        window.removeEventListener('resize', resizeHandler);
-        resizeHandler = null;
-      }
-      cancelScheduledDiscoveryScan();
-      tearDown('unload');
-    }, { once: true });
+    // Not `beforeunload`: ServiceNow can ask "leave without saving?", and the
+    // panel must survive when the user chooses to stay.
+    window.addEventListener('pagehide', onPageHide);
+    document.addEventListener(TAKEOVER_EVENT, shutdown, { once: true });
     chrome.runtime.onMessage.addListener(onRuntimeMessage);
 
     stopNavigation = NS.navigation.start((nowUrl) => {
@@ -4903,13 +5058,18 @@
       return true;
     }
     if (msg.type === MSG.REFRESH) {
-      markExtractorCacheDirty();
-      resetDiscoveryTracking();
-      scheduleRefresh(true, { resetSectionExpansion: true });
+      refreshNow();
       sendResponse({ ok: true });
       return true;
     }
     return undefined;
+  }
+
+  function refreshNow() {
+    markExtractorCacheDirty();
+    resetDiscoveryTracking();
+    resetCompletionPoll();
+    scheduleRefresh(true, { resetSectionExpansion: true });
   }
 
   function evaluate() {
@@ -5116,6 +5276,7 @@
           if (!isExpandedSectionMutation(record)) continue;
           markExtractorCacheDirty();
           resetDiscoveryTracking();
+          resetCompletionPoll();
           scheduleRefresh(true, { idle: true, resetRevalidate: true });
           return;
         }
@@ -5136,13 +5297,7 @@
         const panel = ui.existing();
         if (!panel) {
           log.debug('panel removed from body, remounting');
-          if (!cachedShell) cachedShell = buildPanel();
-          if (currentRecordId) cachedShell.panel.setAttribute('data-record-id', currentRecordId);
-          ui.mountInto(cachedShell.panel);
-          applyHeightMode(cachedShell.panel);
-          if (!settings.panelFullHeight) {
-            ui.attachResize(cachedShell, settings.panelHeightPercent, persistHeight);
-          }
+          ensurePanelMounted();
           lastResultsKey = '';
           restartRevalidateTimer();
           rerenderValues();
@@ -5193,51 +5348,27 @@
   }
 
   function cancelScheduledHydrationCheck() {
-    if (hydrationCheckHandle == null) return;
-    if (hydrationCheckMode === 'idle' && typeof root.cancelIdleCallback === 'function') {
-      root.cancelIdleCallback(hydrationCheckHandle);
-    } else {
-      clearTimeout(hydrationCheckHandle);
-    }
-    hydrationCheckHandle = null;
-    hydrationCheckMode = '';
-    hydrationCheckDelay = Number.POSITIVE_INFINITY;
+    if (hydrationCheck) hydrationCheck.task.cancel();
+    hydrationCheck = null;
   }
 
   function scheduleHydrationCheck(delay = MOUNT_DEBOUNCE_MS) {
     if (state !== S.WAITING && state !== S.DEGRADED) return;
-    const nextDelay = Math.max(0, delay);
-    if (hydrationCheckHandle != null) {
-      if (nextDelay >= hydrationCheckDelay) return;
-      cancelScheduledHydrationCheck();
-    }
-
-    const run = () => {
-      hydrationCheckHandle = null;
-      hydrationCheckMode = '';
-      hydrationCheckDelay = Number.POSITIVE_INFINITY;
-      checkHydration();
+    const dueAt = Date.now() + Math.max(0, delay);
+    // Keep whichever check comes first.
+    if (hydrationCheck && dueAt >= hydrationCheck.dueAt) return;
+    cancelScheduledHydrationCheck();
+    hydrationCheck = {
+      dueAt,
+      task: whenIdleAfter(() => {
+        hydrationCheck = null;
+        checkHydration();
+      }, delay)
     };
-
-    hydrationCheckDelay = nextDelay;
-    if (typeof root.requestIdleCallback === 'function') {
-      hydrationCheckMode = 'idle';
-      hydrationCheckHandle = root.requestIdleCallback(run, { timeout: nextDelay });
-      return;
-    }
-
-    hydrationCheckMode = 'timeout';
-    hydrationCheckHandle = setTimeout(run, nextDelay);
   }
 
   function renderFailedState() {
-    if (!cachedShell) cachedShell = buildPanel();
-    if (currentRecordId) cachedShell.panel.setAttribute('data-record-id', currentRecordId);
-    if (!ui.existing()) ui.mountInto(cachedShell.panel);
-    applyHeightMode(cachedShell.panel);
-    if (!settings.panelFullHeight) {
-      ui.attachResize(cachedShell, settings.panelHeightPercent, persistHeight);
-    }
+    ensurePanelMounted();
     ui.renderEmpty(
       cachedShell.content,
       'Opportunity overview unavailable on this page.',
@@ -5319,10 +5450,7 @@
         btn.textContent = collapsed ? ui.TOGGLE_SHOW : ui.TOGGLE_HIDE;
         btn.setAttribute('aria-expanded', String(!collapsed));
       },
-      onRefresh: () => {
-        resetDiscoveryTracking();
-        scheduleRefresh(true, { resetSectionExpansion: true });
-      },
+      onRefresh: refreshNow,
       onConfigure: () => {
         NS.messages.send({ type: MSG.OPEN_OPTIONS });
       }
@@ -5339,17 +5467,31 @@
     if (!settings) return;
     settings.panelHeightPercent = pct;
     if (heightSaveTimer) clearTimeout(heightSaveTimer);
-    heightSaveTimer = setTimeout(() => {
-      heightSaveTimer = null;
-      storage.set({ panelHeightPercent: pct }).catch(() => { /* best-effort */ });
-    }, 300);
+    heightSaveTimer = setTimeout(flushHeightSave, 300);
+  }
+
+  function flushHeightSave() {
+    if (!heightSaveTimer) return;
+    clearTimeout(heightSaveTimer);
+    heightSaveTimer = null;
+    if (!settings) return;
+    storage.set({ panelHeightPercent: settings.panelHeightPercent }).catch(() => { /* best-effort */ });
   }
 
   let cachedShell = null;
+  let resizeControl = null;     // present while the panel has a drag handle
   let lastResultsKey = '';      // fingerprint of the last rendered payload, used to skip no-op re-renders
   let completionTimer = null;   // polling fallback until all fields populated
   let completionDeadline = 0;
   let completionPollDelay = HYDRATION_POLL_MS;
+  let completionPollSpent = false;  // one catch-up window per record
+
+  function resetCompletionPoll() {
+    if (completionTimer) { clearTimeout(completionTimer); completionTimer = null; }
+    completionDeadline = 0;
+    completionPollDelay = HYDRATION_POLL_MS;
+    completionPollSpent = false;
+  }
 
   function applyHeightMode(panel) {
     if (!panel || !cachedShell) return;
@@ -5363,6 +5505,38 @@
       panel.classList.remove('is-full-height');
       if (body) body.style.maxHeight = `calc(${settings.panelHeightPercent}vh - 54px)`;
     }
+  }
+
+  /* Make the panel match the height settings. Safe to call at any time: the
+   * drag handle is only added or removed when the mode changes. */
+  function applyPanelChrome() {
+    if (!cachedShell) return;
+    applyHeightMode(cachedShell.panel);
+    if (settings.panelFullHeight) {
+      if (resizeControl) resizeControl.detach();
+      resizeControl = null;
+    } else if (resizeControl) {
+      resizeControl.setPercent(settings.panelHeightPercent);
+    } else {
+      resizeControl = ui.attachResize(cachedShell, settings.panelHeightPercent, persistHeight) || null;
+    }
+  }
+
+  /* Put this instance's panel on the page, replacing any other element that
+   * holds its id, such as a dead panel from before the extension was updated. */
+  function ensurePanelMounted() {
+    if (!cachedShell) {
+      cachedShell = buildPanel();
+      resizeControl = null;
+    }
+    const { panel } = cachedShell;
+    if (currentRecordId) panel.setAttribute('data-record-id', currentRecordId);
+    const mounted = ui.existing();
+    if (mounted !== panel) {
+      if (mounted) mounted.remove();
+      ui.mountInto(panel);
+    }
+    applyPanelChrome();
   }
 
   function stopRevalidateTimer() {
@@ -5407,19 +5581,13 @@
   }
 
   function mountSkeleton() {
-    if (!cachedShell) cachedShell = buildPanel();
-    if (currentRecordId) cachedShell.panel.setAttribute('data-record-id', currentRecordId);
-    if (!ui.existing()) ui.mountInto(cachedShell.panel);
-    applyHeightMode(cachedShell.panel);
-    if (!settings.panelFullHeight) {
-      ui.attachResize(cachedShell, settings.panelHeightPercent, persistHeight);
-    }
+    ensurePanelMounted();
     ui.renderSkeleton(cachedShell.content, settings.selectedFields.length || 6);
   }
 
   function finalizeMount({ token, scope }) {
     clearWaitingLoop();
-    if (!ui.existing()) mountSkeleton();
+    if (!cachedShell || !cachedShell.panel.isConnected) mountSkeleton();
     const result = rerenderValues({ token, scope });
     if (result && result.stale) return;
     if (result && result.waiting) {
@@ -5443,8 +5611,7 @@
     pendingDiscoveryScanKey = key;
 
     const run = async () => {
-      discoveryScanHandle = null;
-      discoveryScanMode = '';
+      discoveryScan = null;
       pendingDiscoveryScanKey = '';
       if (isRenderTokenStale(token) || !scope.isConnected) return;
       try {
@@ -5458,17 +5625,7 @@
         log.debug('field discovery scan failed', error && error.message);
       }
     };
-
-    if (typeof root.requestIdleCallback === 'function') {
-      discoveryScanMode = 'idle';
-      discoveryScanHandle = root.requestIdleCallback(() => { run(); }, {
-        timeout: MOUNT_DEBOUNCE_MS
-      });
-      return;
-    }
-
-    discoveryScanMode = 'timeout';
-    discoveryScanHandle = setTimeout(() => { run(); }, MOUNT_DEBOUNCE_MS);
+    discoveryScan = whenIdleAfter(run, MOUNT_DEBOUNCE_MS);
   }
 
   function appendFingerprint(hash, value) {
@@ -5517,6 +5674,7 @@
       requestedColumns || 0,
       responsiveColumns || 0,
       autoHeight ? 1 : 0,
+      new Date().toDateString(), // countdowns change at midnight
       layoutFingerprint(layout),
       hash
     ].join('|');
@@ -5628,26 +5786,22 @@
 
   /* If any selected field is still missing, keep polling for a while. SN
    * renders fields asynchronously and the initial mount often precedes the
-   * final field paint. Combined with the mutation observer below, this
-   * guarantees the panel converges without any user action. */
+   * final field paint.
+   *
+   * A blank field looks the same as one that has not loaded yet, and most
+   * records have a few, so each record gets one window. After that the slower
+   * revalidate timer and the observers pick up late changes. */
   function maybeScheduleCompletionPoll(results) {
     const missing = settings.selectedFields.some((key) => !results[key] || !results[key].found);
     if (!missing) {
-      if (completionTimer) { clearTimeout(completionTimer); completionTimer = null; }
-      completionDeadline = 0;
-      completionPollDelay = HYDRATION_POLL_MS;
+      resetCompletionPoll();
       return;
     }
-    if (completionTimer) return;
-    if (!completionDeadline) {
-      completionDeadline = Date.now() + HYDRATION_TIMEOUT_MS;
-      completionPollDelay = HYDRATION_POLL_MS;
-    }
+    if (completionTimer || completionPollSpent) return;
+    if (!completionDeadline) completionDeadline = Date.now() + HYDRATION_TIMEOUT_MS;
     if (Date.now() > completionDeadline) {
       log.debug('completion poll gave up; some fields still missing');
-      completionTimer = null;
-      completionDeadline = 0;
-      completionPollDelay = HYDRATION_POLL_MS;
+      completionPollSpent = true;
       return;
     }
     const nextDelay = completionPollDelay;
@@ -5677,14 +5831,24 @@
   function scheduleRefresh(immediate, opts = {}) {
     if (state !== S.MOUNTED && state !== S.WAITING && state !== S.DEGRADED) return;
     if (opts.resetRevalidate && state === S.MOUNTED) restartRevalidateTimer();
+
+    // Merge with a pending request, so a page change right after the user
+    // pressed Refresh neither delays nor weakens it.
+    const now = Date.now();
+    const previous = pendingRefresh;
+    const request = {
+      firstRequestedAt: previous ? previous.firstRequestedAt : now,
+      immediate: Boolean(immediate || (previous && previous.immediate)),
+      resetSectionExpansion: Boolean(opts.resetSectionExpansion || (previous && previous.resetSectionExpansion))
+    };
     clearScheduledRefresh();
-    const delay = typeof opts.delay === 'number'
-      ? Math.max(0, opts.delay)
-      : (immediate ? 0 : REFRESH_DEBOUNCE_MS);
+    const delay = request.immediate
+      ? 0
+      : Math.max(0, Math.min(REFRESH_DEBOUNCE_MS, request.firstRequestedAt + REFRESH_MAX_WAIT_MS - now));
+
     const run = () => {
-      refreshDebounceTimer = null;
-      refreshDebounceMode = '';
-      if (opts.resetSectionExpansion) resetSectionExpansionTracking();
+      pendingRefresh = null;
+      if (request.resetSectionExpansion) resetSectionExpansionTracking();
       const liveId = liveRecordId();
       if (liveId && liveId !== currentRecordId) {
         evaluate();
@@ -5696,23 +5860,20 @@
       }
       if (!ui.existing()) {
         log.debug('panel missing, rebuilding');
-        cachedShell = buildPanel();
-        if (currentRecordId) cachedShell.panel.setAttribute('data-record-id', currentRecordId);
-        ui.mountInto(cachedShell.panel);
-        applyHeightMode(cachedShell.panel);
-        if (!settings.panelFullHeight) {
-          ui.attachResize(cachedShell, settings.panelHeightPercent, persistHeight);
-        }
+        cachedShell = null;
+        lastResultsKey = '';
+        ensurePanelMounted();
       }
       rerenderValues();
     };
-    if (opts.idle && typeof root.requestIdleCallback === 'function') {
-      refreshDebounceMode = 'idle';
-      refreshDebounceTimer = root.requestIdleCallback(run, { timeout: delay });
-      return;
+
+    if (opts.idle) {
+      request.cancel = whenIdleAfter(run, delay).cancel;
+    } else {
+      const timer = setTimeout(run, delay);
+      request.cancel = () => clearTimeout(timer);
     }
-    refreshDebounceMode = 'timeout';
-    refreshDebounceTimer = setTimeout(run, delay);
+    pendingRefresh = request;
   }
 
   NS.controller = { init, _state: () => state };

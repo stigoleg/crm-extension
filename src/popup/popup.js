@@ -17,6 +17,34 @@
   let currentTabId = null;
   let supported = false;
 
+  function describeStatus(settings, page) {
+    if (!supported) {
+      return {
+        ok: false,
+        text: 'Not a CRM opportunity page',
+        hint: 'Settings below are saved globally and apply on supported opportunity pages.'
+      };
+    }
+    if (!settings.enabled) {
+      return { ok: false, text: 'Overview panel is turned off', hint: 'Turn it on below to show it on this page.' };
+    }
+    if (!page || !page.ok) {
+      return { ok: false, text: 'Panel not loaded', hint: 'Reload this page to load the overview panel.' };
+    }
+    switch (page.state) {
+      case 'mounted':
+        return { ok: true, text: 'Active on this tab', hint: 'The overview panel is showing on this page.' };
+      case 'degraded':
+        return {
+          ok: false,
+          text: 'Couldn’t read this opportunity',
+          hint: 'The form took too long to appear. Press Refresh panel, or reopen the record.'
+        };
+      default:
+        return { ok: true, text: 'Loading…', hint: 'Waiting for ServiceNow to finish loading the form.' };
+    }
+  }
+
   async function render() {
     const settings = await storage.get();
     enabledCb.checked = Boolean(settings.enabled);
@@ -27,14 +55,14 @@
     supported = Boolean(res && res.supported);
     currentTabId = res && res.tabId;
 
-    statusRoot.classList.toggle('supported', supported);
-    statusRoot.classList.toggle('unsupported', !supported);
-    statusText.textContent = supported
-      ? 'Active on this tab'
-      : 'Not a CRM opportunity page';
-    hint.textContent = supported
-      ? 'The overview panel is injected on this page.'
-      : 'Settings below are saved globally and apply on supported opportunity pages.';
+    const page = supported && settings.enabled && currentTabId != null
+      ? await messages.sendToTab(currentTabId, { type: MSG.GET_STATUS })
+      : null;
+    const status = describeStatus(settings, page);
+    statusRoot.classList.toggle('supported', status.ok);
+    statusRoot.classList.toggle('unsupported', !status.ok);
+    statusText.textContent = status.text;
+    hint.textContent = status.hint;
 
     // Refresh + page-specific toggles only usable when supported; settings
     // stay editable either way.

@@ -9,6 +9,7 @@ const sourceFiles = [
   'src/shared/constants.js',
   'src/shared/log.js',
   'src/shared/url.js',
+  'src/shared/schedule.js',
   'src/shared/storage.js',
   'src/shared/discovery-storage.js',
   'src/shared/messages.js',

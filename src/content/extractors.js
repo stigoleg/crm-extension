@@ -282,7 +282,7 @@
   }
 
   function pushTextPart(out, seen, value) {
-    const text = textOf(value);
+    const text = typeof value === 'string' ? normalizeText(value) : textOf(value);
     const normalized = normalizeText(text);
     if (!normalized || seen.has(normalized)) return;
     seen.add(normalized);
@@ -1007,6 +1007,14 @@
     return candidates.includes(norm);
   }
 
+  /* Keep separate pills separate: joining them loses the boundaries as soon as
+   * a name contains a comma. */
+  function foundResult(key, hit, source) {
+    const result = { key, found: true, value: hit.value, source };
+    if (Array.isArray(hit.badges) && hit.badges.length) result.badges = hit.badges;
+    return result;
+  }
+
   function extractField(rootEl, key, context = extractionContextFor(rootEl)) {
     const field = byKey[key];
     if (!field) return { key, found: false, value: '', source: 'unknown-key' };
@@ -1019,7 +1027,7 @@
           continue;
         }
         log.debug(`found ${key} via ${hit.source}`);
-        return { key, found: true, value: hit.value, source: hit.source };
+        return foundResult(key, hit, hit.source);
       } catch (e) {
         log.debug(`strategy threw for ${key}`, e && e.message);
       }
@@ -1033,7 +1041,7 @@
           if (!hit || !hit.value) continue;
           if (looksLikeOwnLabel(field, hit.value)) continue;
           log.debug(`found ${key} via body fallback ${hit.source}`);
-          return { key, found: true, value: hit.value, source: `body-fallback:${hit.source}` };
+          return foundResult(key, hit, `body-fallback:${hit.source}`);
         } catch (e) {
           log.debug(`body fallback strategy threw for ${key}`, e && e.message);
         }
