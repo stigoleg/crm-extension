@@ -179,6 +179,11 @@ larger change also check a real record:
   Chrome ignores paths in `host_permissions`, so this covers the whole host. The
   panel itself only runs on opportunity records.
 
+After updating from 1.1.0, the details page in `chrome://extensions` still says
+"Read your browsing history" and lists every https site. Chrome keeps showing what
+was approved earlier. Version 1.2.0 no longer has that access, and a new
+installation does not show it.
+
 ## Stored data
 
 - **Settings and layouts** are in `chrome.storage.sync`, so Chrome syncs them
