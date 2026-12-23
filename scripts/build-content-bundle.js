@@ -9,13 +9,20 @@ const sourceFiles = [
   'src/shared/constants.js',
   'src/shared/log.js',
   'src/shared/url.js',
+  'src/shared/schedule.js',
+  'src/shared/dom.js',
+  'src/shared/extension-context.js',
+  'src/shared/field-layout.js',
   'src/shared/storage.js',
   'src/shared/discovery-storage.js',
   'src/shared/messages.js',
   'src/shared/markdown.js',
   'src/shared/clipboard.js',
+  'src/shared/overview-export.js',
   'src/shared/dates.js',
   'src/content/field-registry.js',
+  'src/shared/presets.js',
+  'src/shared/visit-history.js',
   'src/content/extractors.js',
   'src/content/section-expander.js',
   'src/content/original-description-enhancer.js',
@@ -42,4 +49,14 @@ const bundle = [
   })
 ).join('\n');
 
-fs.writeFileSync(outputFile, `${bundle}\n`);
+const next = `${bundle}\n`;
+
+if (process.argv.includes('--check')) {
+  if (fs.readFileSync(outputFile, 'utf8') !== next) {
+    console.error('The content bundle is out of date. Run `npm run build:content` and commit the result.');
+    process.exit(1);
+  }
+  console.log('The content bundle is up to date.');
+} else {
+  fs.writeFileSync(outputFile, next);
+}

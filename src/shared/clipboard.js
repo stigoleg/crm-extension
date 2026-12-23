@@ -71,5 +71,10 @@
     return writePlain(doc, String(text));
   }
 
-  NS.clipboard = { copyDescription };
+  /* Copy text that already exists as both Markdown and HTML. */
+  function copyOverview({ markdown, html }, format) {
+    return format === 'rich' ? writeRich(document, markdown, html) : writePlain(document, markdown);
+  }
+
+  NS.clipboard = { copyDescription, copyOverview };
 })(typeof self !== 'undefined' ? self : globalThis);

@@ -33,6 +33,17 @@
     .row-setting { align-items: flex-start; gap: 12px; padding: 8px 0; }
     .row-setting input[type="checkbox"] { margin-top: 2px; }
     .row-body { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+    .key-facts { border: 0; margin: 0; padding: 8px 0 8px 34px; }
+    .key-facts legend { padding: 0; }
+    .key-facts .inline { gap: 8px; }
+    .key-facts select { flex: 1 1 140px; }
+    .presets { margin-bottom: 12px; }
+    .presets-new { display: inline-flex; align-items: center; gap: 8px; margin-left: auto; }
+    .presets select { max-width: 180px; }
+    .presets input { width: 150px; }
+    .btn:disabled { opacity: 0.5; cursor: default; }
+    .presets select, .presets input,
+    .key-facts select,
     .row-setting select {
       margin-top: 4px;
       max-width: 260px;
@@ -276,6 +287,23 @@
 
     <section class="card">
       <h2>Layout <span class="hint">drag to reorder · drag the right edge to span more columns · add spacer cells</span></h2>
+      <div class="inline presets">
+        <label class="hint" for="presetSelect">Layout:</label>
+        <select id="presetSelect"></select>
+        <label class="hint" for="presetName">Name:</label>
+        <input type="text" id="presetName" maxlength="40" autocomplete="off">
+        <button type="button" class="btn" id="deletePreset">Delete</button>
+        <span class="presets-new">
+          <label class="hint" for="presetSource">New layout from:</label>
+          <select id="presetSource">
+            <option value="copy">This layout</option>
+            <option value="APPS">APPS fields</option>
+            <option value="DPS">DPS fields</option>
+            <option value="Advisory">Advisory fields</option>
+          </select>
+          <button type="button" class="btn" id="addPreset">Add</button>
+        </span>
+      </div>
       <div class="inline">
         <span class="hint">Columns:</span>
         <div class="segment" id="columnsSegment" role="tablist" aria-label="Panel columns">
@@ -320,6 +348,26 @@
           <span class="row-help">Make the extension panel fill the page height. Turn this off if you want to drag the panel’s bottom edge to resize it.</span>
         </span>
       </label>
+      <fieldset class="row-body key-facts" id="keyFacts" aria-describedby="keyFactsHelp">
+        <legend class="row-title">Key facts while collapsed</legend>
+        <span class="row-help" id="keyFactsHelp">Shown beside the panel’s buttons on wide windows. Choose up to four fields, or none.</span>
+        <div class="inline" id="keyFactPickers"></div>
+      </fieldset>
+      <label class="row row-setting">
+        <input type="checkbox" id="trackChanges">
+        <span class="row-body">
+          <span class="row-title">Mark what changed since your last visit</span>
+          <span class="row-help">Shows the previous value on the card. A visit ends when you have been away from the opportunity for 30 minutes. The values are kept on this computer only, for up to 200 opportunities and 90 days. Long texts are not kept, only a fingerprint that shows whether they changed.</span>
+        </span>
+      </label>
+      <div class="key-facts inline">
+        <button type="button" class="btn" id="clearHistory">Clear history</button>
+        <span class="row-help" id="historyStatus" role="status"></span>
+      </div>
+      <div class="row-body key-facts">
+        <span class="row-title">Keyboard shortcut</span>
+        <span class="row-help">Expand or collapse the panel with <kbd id="shortcut">Alt+Shift+O</kbd>. Change it at <code>chrome://extensions/shortcuts</code>.</span>
+      </div>
     </section>
 
     <section class="card">
@@ -353,8 +401,8 @@
       </label>
       <label class="row row-setting">
         <span class="row-body">
-          <span class="row-title">Copy Description content format</span>
-          <span class="row-help">Used by the copy button on the native Description field and the panel’s Description card.</span>
+          <span class="row-title">Copy format</span>
+          <span class="row-help">Used when copying the whole overview, and by the copy buttons on the Description.</span>
           <select id="descriptionCopyFormat">
             <option value="markdown">Raw markdown</option>
             <option value="rich">Rich text (HTML)</option>
@@ -395,10 +443,14 @@
   <script src="../shared/constants.js"></script>
   <script src="../shared/log.js"></script>
   <script src="../shared/url.js"></script>
+  <script src="../shared/extension-context.js"></script>
+  <script src="../shared/field-layout.js"></script>
   <script src="../shared/storage.js"></script>
   <script src="../shared/discovery-storage.js"></script>
   <script src="../shared/messages.js"></script>
   <script src="../content/field-registry.js"></script>
+  <script src="../shared/presets.js"></script>
+  <script src="../shared/visit-history.js"></script>
   <script src="options.js"></script>
 </body>
 </html>

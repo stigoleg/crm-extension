@@ -2,6 +2,7 @@
   'use strict';
   const NS = (root.SNCRM = root.SNCRM || {});
   const log = NS.log.make('desc');
+  const { parentElementOrHost, textOf } = NS.dom;
   const storage = NS.storage;
   const FIELD_CLASS = 'sncrm-original-description-field';
   const FLOW_CLASS = 'sncrm-original-description-flow';
@@ -55,25 +56,15 @@
   // mounts are removed even across shadow roots, which document.querySelector
   // cannot see.
   const mountedCopyRows = new Set();
-  let activeResizeObserver = null;
   let preferredEditorHeight = null;
+  // Stored height seen by the last apply(), to tell a change made elsewhere
+  // (settings page, another tab) from our own not-yet-saved adjustment.
+  let lastStoredHeight = null;
+  let stopNativeResizeWatch = null;
   let saveHeightTimer = null;
   let dragState = null;
   let dragFrameHandle = null;
   let pendingDragHeight = null;
-
-  function parentElementOrHost(node) {
-    if (!node) return null;
-    if (node.parentElement) return node.parentElement;
-    const rootNode = node.getRootNode && node.getRootNode();
-    return rootNode && rootNode.host instanceof Element ? rootNode.host : null;
-  }
-
-  function textOf(el) {
-    if (!el) return '';
-    const t = (el.innerText || el.textContent || '').replace(/\u00A0/g, ' ');
-    return t.replace(/\s+/g, ' ').trim();
-  }
 
   function matchesEditor(node) {
     if (!node || !(node instanceof Element)) return false;
@@ -488,14 +479,9 @@
   function normalizeMode(settings) {
     const storedHeight = normalizeStoredHeight(settings && settings.originalDescriptionHeight);
     const stylingEnabled = Boolean(settings && settings.enhanceOriginalDescription === true);
-    const sizingEnabled = Boolean(settings && (settings.largeOriginalDescription === true || storedHeight != null));
-    return {
-      active: Boolean(settings && (stylingEnabled || sizingEnabled)),
-      stylingEnabled,
-      sizingEnabled,
-      isLarge: Boolean(settings && settings.largeOriginalDescription === true),
-      storedHeight
-    };
+    const isLarge = Boolean(settings && settings.largeOriginalDescription === true);
+    // A stored height adjusts an enhanced field; it never switches one on.
+    return { active: stylingEnabled || isLarge, stylingEnabled, isLarge, storedHeight };
   }
 
   function sameMode(a, b) {
@@ -503,7 +489,6 @@
       a &&
       b &&
       a.stylingEnabled === b.stylingEnabled &&
-      a.sizingEnabled === b.sizingEnabled &&
       a.isLarge === b.isLarge
     );
   }
@@ -656,6 +641,53 @@
     persistHeightDebounced(clamped);
   }
 
+  /* Forget the chosen height and size the field from its content again. */
+  function resetToAutomaticHeight() {
+    if (saveHeightTimer) { clearTimeout(saveHeightTimer); saveHeightTimer = null; }
+    preferredEditorHeight = null;
+    if (activeTarget && activeMode) applyLayoutStyles(activeTarget, activeMode);
+    storage.set({ originalDescriptionHeight: null }).catch(() => {
+      log.debug('failed to clear original description height');
+    });
+  }
+
+  /* The browser's own resize corner reports nothing but size changes, and
+   * ServiceNow, window resizes and the first observer callback change the size
+   * too. Only a size change while the pointer is held on the field is the
+   * user's choice. */
+  function watchNativeResize(editorEl) {
+    if (typeof ResizeObserver === 'undefined') return () => {};
+    const view = editorEl.ownerDocument.defaultView || root;
+    let held = false;
+    let startHeight = 0;
+    const measure = (entry) => inlineHeightOf(editorEl) || resizeObserverHeight(entry, editorEl);
+    const onDown = () => {
+      held = true;
+      startHeight = measure();
+    };
+    const onUp = () => {
+      if (!held) return;
+      held = false;
+      const height = measure();
+      if (height >= MIN_RESIZE_EDITOR_HEIGHT && height !== startHeight) commitHeight(height);
+    };
+    const observer = new ResizeObserver((entries) => {
+      if (!held || !activeTarget || activeTarget.editorEl !== editorEl) return;
+      const height = measure(entries && entries[0]);
+      if (height >= MIN_RESIZE_EDITOR_HEIGHT && height !== startHeight) commitHeight(height);
+    });
+    observer.observe(editorEl);
+    editorEl.addEventListener('pointerdown', onDown);
+    view.addEventListener('pointerup', onUp, true);
+    view.addEventListener('pointercancel', onUp, true);
+    return () => {
+      observer.disconnect();
+      editorEl.removeEventListener('pointerdown', onDown);
+      view.removeEventListener('pointerup', onUp, true);
+      view.removeEventListener('pointercancel', onUp, true);
+    };
+  }
+
   function setLiveHeight(nextHeight) {
     const clamped = clampHeight(nextHeight);
     if (activeTarget) {
@@ -695,11 +727,13 @@
     if (dragState.pointerId !== undefined && event.pointerId !== dragState.pointerId) return;
     const delta = event.clientY - dragState.startY;
     const finalHeight = clampHeight(dragState.startHeight + delta);
+    const moved = delta !== 0;
     try { activeHandle.releasePointerCapture(dragState.pointerId); } catch (_) {}
     activeHandle.classList.remove('is-dragging');
     dragState = null;
     clearPendingDragHeight();
-    commitHeight(finalHeight);
+    // A plain click, or half of a double-click, is not a resize.
+    if (moved) commitHeight(finalHeight);
   }
 
   function onHandleKeyDown(event) {
@@ -726,12 +760,14 @@
     handle.setAttribute('aria-orientation', 'horizontal');
     handle.setAttribute('aria-label', 'Resize Description field');
     handle.setAttribute('tabindex', '0');
+    handle.setAttribute('title', 'Drag to resize. Double-click for automatic height.');
     row.appendChild(handle);
     handle.addEventListener('pointerdown', onHandlePointerDown);
     handle.addEventListener('pointermove', onHandlePointerMove);
     handle.addEventListener('pointerup', onHandlePointerEnd);
     handle.addEventListener('pointercancel', onHandlePointerEnd);
     handle.addEventListener('keydown', onHandleKeyDown);
+    handle.addEventListener('dblclick', resetToAutomaticHeight);
     return { row, handle };
   }
 
@@ -845,7 +881,7 @@
     removeAllMountedCopyRows();
     // Belt-and-braces: sweep any stragglers from earlier bundle instances that
     // are still in the document's light DOM.
-    for (const stray of document.querySelectorAll('.' + COPY_ROW_CLASS)) {
+    for (const stray of document.querySelectorAll(`.${COPY_ROW_CLASS}, .${RESIZE_ROW_CLASS}`)) {
       stray.remove();
     }
     activeCopyRow = null;
@@ -854,9 +890,9 @@
 
   function clear() {
     flushPendingHeightSave();
-    if (activeResizeObserver) {
-      activeResizeObserver.disconnect();
-      activeResizeObserver = null;
+    if (stopNativeResizeWatch) {
+      stopNativeResizeWatch();
+      stopNativeResizeWatch = null;
     }
     removeHandle();
     removeCopyButton();
@@ -896,10 +932,11 @@
     const sameTarget = activeTarget && activeTarget.editorEl === target.editorEl;
     if (!sameTarget || !sameMode(activeMode, mode)) clear();
 
-    // Stored value wins on initial apply for this session. Once preferred is
-    // set (from storage OR from a completed handle interaction), it stays.
-    if (mode.storedHeight != null || preferredEditorHeight == null) {
+    // Follow the stored height when it changes, including back to automatic.
+    // Otherwise keep this session's height, which may not be saved yet.
+    if (mode.storedHeight !== lastStoredHeight && !saveHeightTimer) {
       preferredEditorHeight = mode.storedHeight;
+      lastStoredHeight = mode.storedHeight;
     }
 
     const { editorEl, shadowRoot } = target;
@@ -928,26 +965,7 @@
 
     if (!activeCopyButton) mountCopyButton(target);
 
-    // Observe native resize-corner drags. Height is set without !important so
-    // the browser's own resize drag can update element.style.height freely.
-    // When the ResizeObserver fires we treat any height change as the new user
-    // preference and persist it — the custom-handle and keyboard paths also
-    // call commitHeight which calls persistHeightDebounced, so all resize
-    // mechanisms converge on the same persistence path.
-    if (!activeResizeObserver && typeof ResizeObserver !== 'undefined' && target.editorEl) {
-      const observed = target.editorEl;
-      const ro = new ResizeObserver((entries) => {
-        if (!activeTarget || activeTarget.editorEl !== observed) { ro.disconnect(); return; }
-        const h = resizeObserverHeight(entries && entries[0], observed);
-        if (h >= MIN_RESIZE_EDITOR_HEIGHT) {
-          // commitHeight syncs preferredEditorHeight, editorEl height,
-          // surfaceEl min-height, and debounce-persists in one place.
-          commitHeight(h);
-        }
-      });
-      ro.observe(observed);
-      activeResizeObserver = ro;
-    }
+    if (!stopNativeResizeWatch) stopNativeResizeWatch = watchNativeResize(editorEl);
 
     log.debug('enhanced original description field', {
       large: mode.isLarge,

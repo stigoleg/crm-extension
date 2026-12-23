@@ -11,16 +11,14 @@
   const NS = (root.SNCRM = root.SNCRM || {});
 
   NS.constants = Object.freeze({
-    /* Path-based gate. ServiceNow CRM instances live at different hosts
-     * (alfred.service-now.com, thehub.soprasteria.com, customer-instance, …)
-     * but the UX Framework route is identical on every instance. The manifest
-     * uses `https://*\/x/ssasi/crm/record/x_ssasi_crm_opportunity/*` and the
-     * runtime rule below enforces the exact path prefix. */
+    /* The manifest decides which hosts the extension may run on. Every host
+     * serves opportunities on the same UX Framework route, so the runtime only
+     * checks this path. */
     SUPPORTED_PATH_PREFIX: '/x/ssasi/crm/record/x_ssasi_crm_opportunity/',
     SUPPORTED_SCHEMES: ['https:'],
     PANEL_ID: 'sncrm-overview-panel',
-    STYLE_ID: 'sncrm-overview-styles',
     STORAGE_KEY: 'sncrm.settings.v1',
+    PRESET_KEY_PREFIX: 'sncrm.preset.v1.',
     DISCOVERY_STORAGE_KEY: 'sncrm.discovery.v1',
     SETTINGS_VERSION: 1,
     MOUNT_DEBOUNCE_MS: 150,
@@ -31,8 +29,8 @@
     NAV_POLL_MS: 500,
     MSG: {
       GET_STATUS: 'sncrm/get-status',
-      STATUS_CHANGED: 'sncrm/status-changed',
       REFRESH: 'sncrm/refresh',
+      TOGGLE_PANEL: 'sncrm/toggle-panel',
       OPEN_OPTIONS: 'sncrm/open-options'
     }
   });
@@ -66,9 +64,8 @@
   const NS = (root.SNCRM = root.SNCRM || {});
   const { SUPPORTED_PATH_PREFIX, SUPPORTED_SCHEMES } = NS.constants;
 
-  /* Authoritative runtime gate. Host-agnostic because ServiceNow CRM is
-   * hosted under different instance domains per customer. The stable part is
-   * the path (the UX Framework route for the opportunity table). */
+  /* Authoritative runtime gate. It checks the path only: Chrome runs the
+   * extension, and shows it tab addresses, just on the hosts in the manifest. */
   function parse(url) {
     if (typeof url !== 'string' || !url) return null;
     try { return new URL(url); } catch { return null; }
@@ -91,66 +88,115 @@
     return seg || null;
   }
 
-  NS.url = { isSupportedUrl, extractRecordId };
+  /* A link to the record itself, without the tab, filters or tracking that the
+   * current address may carry. */
+  function recordLink(url) {
+    const id = isSupportedUrl(url) ? extractRecordId(url) : null;
+    return id ? parse(url).origin + SUPPORTED_PATH_PREFIX + id : '';
+  }
+
+  NS.url = { isSupportedUrl, extractRecordId, recordLink };
 })(typeof self !== 'undefined' ? self : globalThis);
 
-/* src/shared/storage.js */
+/* src/shared/schedule.js */
 (function (root) {
   'use strict';
   const NS = (root.SNCRM = root.SNCRM || {});
-  const { STORAGE_KEY, SETTINGS_VERSION } = NS.constants;
-  const log = NS.log.make('storage');
-  const DEFAULT_COLUMNS = 3;
-  const MAX_LAYOUT_COLUMNS = 4;
-  const FULL_SPAN_KEYS = new Set(['description', 'next_step', 'apps_comments']);
 
-  const DEFAULT_FIELDS = [
-    'account',
-    'opportunity_name',
-    'stage',
-    'due_date',
-    'close_date',
-    'bid_room',
-    'apps_status',
-    'apps_client_developer',
-    'apps_community',
-    'apps_opportunity_manager',
-    'apps_opportunity_team',
-    'description',
-    'next_step'
-  ];
+  /* How long the browser may hold back a due task while it is busy. */
+  const IDLE_GRACE_MS = 200;
 
-  function normalizeSpan(span, fallback) {
-    const value = Number.isFinite(span) ? Math.round(span) : fallback;
-    return Math.max(1, Math.min(MAX_LAYOUT_COLUMNS, value || 1));
+  /* Run `fn` once at least `delay` ms have passed, at the next idle moment.
+   *
+   * `requestIdleCallback(fn, { timeout })` alone is not a delay: `timeout` is
+   * only the longest the browser may wait, so on a quiet page the callback runs
+   * within milliseconds. The delay has to come from a timer first. */
+  function whenIdleAfter(fn, delay = 0) {
+    const wait = Math.max(0, Number(delay) || 0);
+    const hasIdle = typeof root.requestIdleCallback === 'function';
+    let timer = null;
+    let idle = null;
+
+    const run = () => {
+      timer = null;
+      idle = null;
+      fn();
+    };
+    const waitForIdle = () => {
+      timer = null;
+      if (!hasIdle) { run(); return; }
+      idle = root.requestIdleCallback(run, { timeout: IDLE_GRACE_MS });
+    };
+
+    if (wait > 0 || !hasIdle) timer = root.setTimeout(waitForIdle, wait);
+    else waitForIdle();
+
+    return {
+      cancel() {
+        if (timer != null) root.clearTimeout(timer);
+        if (idle != null && typeof root.cancelIdleCallback === 'function') root.cancelIdleCallback(idle);
+        timer = null;
+        idle = null;
+      }
+    };
   }
 
-  function defaultSpanForKey(key, columns) {
-    return FULL_SPAN_KEYS.has(key) ? columns : 1;
+  NS.schedule = { whenIdleAfter };
+})(typeof self !== 'undefined' ? self : globalThis);
+
+/* src/shared/dom.js */
+/* DOM helpers shared by everything that reads the ServiceNow page. */
+(function (root) {
+  'use strict';
+  const NS = (root.SNCRM = root.SNCRM || {});
+
+  /* The parent element, stepping out of a shadow root to its host. */
+  function parentElementOrHost(node) {
+    if (!node) return null;
+    if (node.parentElement) return node.parentElement;
+    const rootNode = node.getRootNode && node.getRootNode();
+    return rootNode && rootNode.host instanceof Element ? rootNode.host : null;
   }
 
-  function fieldLayoutFromKeys(keys, columns) {
-    return (keys || []).map((key) => ({
-      type: 'field',
-      key,
-      span: defaultSpanForKey(key, columns)
-    }));
+  /* Visible text on one line, with no-break spaces treated as spaces. */
+  function textOf(el) {
+    if (!el) return '';
+    return (el.innerText || el.textContent || '').replace(/[\u00A0\s]+/g, ' ').trim();
   }
 
-  function selectedFieldsFromLayout(layout) {
-    const out = [];
-    const seen = new Set();
-    for (const item of layout || []) {
-      if (!item || item.type !== 'field' || typeof item.key !== 'string' || seen.has(item.key)) continue;
-      seen.add(item.key);
-      out.push(item.key);
-    }
-    return out;
+  NS.dom = { parentElementOrHost, textOf };
+})(typeof self !== 'undefined' ? self : globalThis);
+
+/* src/shared/extension-context.js */
+/* A content script outlives its extension: after a reload or update the old
+ * copy keeps running until the new one takes over, but every browser API it
+ * calls fails. That is expected and must not show up as an error. */
+(function (root) {
+  'use strict';
+  const NS = (root.SNCRM = root.SNCRM || {});
+
+  function isInvalidated(error) {
+    if (typeof chrome === 'undefined' || !chrome.storage) return true;
+    return /Extension context invalidated/i.test(String((error && error.message) || error || ''));
   }
+
+  NS.extensionContext = { isInvalidated };
+})(typeof self !== 'undefined' ? self : globalThis);
+
+/* src/shared/field-layout.js */
+/* The arrangement of fields in the panel: a list of
+ *   { type: 'field', key, span }  and  { type: 'empty', id, span: 1 }.
+ * Pure functions, used by storage, the settings page and the content script. */
+(function (root) {
+  'use strict';
+  const NS = (root.SNCRM = root.SNCRM || {});
+  const MAX_COLUMNS = 4;
+  const MAX_KEY_FACTS = 4;
+  const FULL_WIDTH_KEYS = new Set(['description', 'next_step', 'apps_comments']);
 
   /* Backwards-compatibility: the first registry used camelCase keys. Map old
    * selections to their current canonical column names so user settings
-   * survive the upgrade. Unknown legacy keys are silently dropped. */
+   * survive the upgrade. */
   const LEGACY_KEY_MAP = Object.freeze({
     name: 'opportunity_name',
     dueDate: 'due_date',
@@ -169,6 +215,150 @@
     createdOn: 'sys_created_on',
     updatedOn: 'sys_updated_on'
   });
+
+  function normalizeSpan(span, fallback) {
+    const value = Number.isFinite(span) ? Math.round(span) : fallback;
+    return Math.max(1, Math.min(MAX_COLUMNS, value || 1));
+  }
+
+  function defaultSpan(key, columns) {
+    return FULL_WIDTH_KEYS.has(key) ? columns : 1;
+  }
+
+  function normalizeKeys(keys) {
+    return Array.from(new Set(
+      (keys || []).filter((k) => typeof k === 'string').map((k) => LEGACY_KEY_MAP[k] || k)
+    ));
+  }
+
+  function fromKeys(keys, columns) {
+    return (keys || []).map((key) => ({ type: 'field', key, span: defaultSpan(key, columns) }));
+  }
+
+  /* The field keys of a layout, in order and without repeats. */
+  function keysOf(layout) {
+    return Array.from(new Set(
+      (layout || [])
+        .filter((item) => item && item.type === 'field' && typeof item.key === 'string')
+        .map((item) => item.key)
+    ));
+  }
+
+  /* Accept stored data of any age and return a well-formed layout. */
+  function normalize(items, columns) {
+    const out = [];
+    const seen = new Set();
+    let emptyIndex = 0;
+    for (const raw of items || []) {
+      if (!raw) continue;
+      const item = typeof raw === 'string' ? { key: raw } : raw;
+      if (item.type === 'empty') {
+        out.push({
+          type: 'empty',
+          id: typeof item.id === 'string' && item.id ? item.id : `empty-${emptyIndex++}`,
+          span: 1
+        });
+        continue;
+      }
+      const key = typeof item.key === 'string' ? (LEGACY_KEY_MAP[item.key] || item.key) : '';
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      out.push({ type: 'field', key, span: normalizeSpan(item.span, defaultSpan(key, columns)) });
+    }
+    return out;
+  }
+
+  /* Every field the panel needs to read: the cards, plus the key facts that
+   * show while it is collapsed. */
+  function wantedKeys(settings) {
+    return Array.from(new Set([
+      ...((settings && settings.selectedFields) || []),
+      ...((settings && settings.collapsedFields) || [])
+    ]));
+  }
+
+  /* Fields found on the page start out as `detected:<name>`. Once the static
+   * registry learns a field, settings must follow it to its permanent key.
+   * Returns the settings to save, or null when nothing changes. */
+  function migrationPatch(settings, registry) {
+    if (!settings || !Array.isArray(settings.fieldLayout)) return null;
+    const seen = new Set();
+    const fieldLayout = [];
+    for (const item of settings.fieldLayout) {
+      if (!item) continue;
+      if (item.type !== 'field') {
+        fieldLayout.push(item);
+        continue;
+      }
+      const key = registry.canonicalKey(item.key);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      fieldLayout.push(key === item.key ? item : { ...item, key });
+    }
+    const patch = {
+      fieldLayout,
+      selectedFields: keysOf(fieldLayout),
+      collapsedFields: Array.from(new Set((settings.collapsedFields || []).map(registry.canonicalKey)))
+    };
+    const changed = Object.keys(patch).some((name) => (
+      JSON.stringify(patch[name]) !== JSON.stringify(settings[name] || [])
+    ));
+    return changed ? patch : null;
+  }
+
+  /* Detected fields in use must stay known even when this computer has not
+   * seen them on a page yet: settings sync between computers, discoveries
+   * do not. */
+  function withWantedDetected(fields, settings, registry) {
+    const out = Array.isArray(fields) ? fields.slice() : [];
+    const known = new Set(out.map((field) => field && field.key));
+    for (const key of wantedKeys(settings)) {
+      if (!registry.isDetectedKey(key) || known.has(key)) continue;
+      out.push(registry.createDetectedField({
+        key,
+        serviceNowName: registry.serviceNowNameFromDetectedKey(key)
+      }));
+    }
+    return out;
+  }
+
+  NS.fieldLayout = {
+    MAX_COLUMNS,
+    MAX_KEY_FACTS,
+    fromKeys,
+    keysOf,
+    migrationPatch,
+    normalize,
+    normalizeKeys,
+    wantedKeys,
+    withWantedDetected
+  };
+})(typeof self !== 'undefined' ? self : globalThis);
+
+/* src/shared/storage.js */
+(function (root) {
+  'use strict';
+  const NS = (root.SNCRM = root.SNCRM || {});
+  const { STORAGE_KEY, SETTINGS_VERSION, PRESET_KEY_PREFIX } = NS.constants;
+  const log = NS.log.make('storage');
+  const DEFAULT_COLUMNS = 3;
+  const { extensionContext, fieldLayout } = NS;
+
+  const DEFAULT_FIELDS = [
+    'account',
+    'opportunity_name',
+    'stage',
+    'due_date',
+    'close_date',
+    'bid_room',
+    'apps_status',
+    'apps_client_developer',
+    'apps_community',
+    'apps_opportunity_manager',
+    'apps_opportunity_team',
+    'description',
+    'next_step'
+  ];
 
   const DEFAULTS = Object.freeze({
     version: SETTINGS_VERSION,
@@ -194,7 +384,13 @@
     /* If true, the Description block grows to fit its content (no internal
      * scrollbar). The panel scrollbar takes over for very long content. */
     descriptionAutoHeight: true,
-    fieldLayout: fieldLayoutFromKeys(DEFAULT_FIELDS, DEFAULT_COLUMNS),
+    /* Key facts shown beside the buttons while the panel is collapsed. */
+    collapsedFields: ['stage', 'apps_status', 'due_date'],
+    /* Mark fields that changed since the last visit to a record. */
+    trackChanges: true,
+    /* The named layout that `columns` and `fieldLayout` belong to. */
+    activePreset: 'default',
+    fieldLayout: fieldLayout.fromKeys(DEFAULT_FIELDS, DEFAULT_COLUMNS),
     selectedFields: DEFAULT_FIELDS.slice()
   });
   const SETTING_KEYS = Object.freeze(
@@ -207,64 +403,6 @@
   let extensionContextInvalidated = false;
 
   function clone(v) { return JSON.parse(JSON.stringify(v)); }
-
-  function isExtensionContextInvalidatedError(error) {
-    const message = error && typeof error.message === 'string'
-      ? error.message
-      : String(error || '');
-    return /Extension context invalidated/i.test(message);
-  }
-
-  function normalizeFieldKeys(keys) {
-    const migrated = (keys || [])
-      .filter((k) => typeof k === 'string')
-      .map((k) => LEGACY_KEY_MAP[k] || k);
-    const seen = new Set();
-    const deduped = [];
-    for (const k of migrated) {
-      if (seen.has(k)) continue;
-      seen.add(k);
-      deduped.push(k);
-    }
-    return deduped;
-  }
-
-  function normalizeFieldLayout(items, columns) {
-    const out = [];
-    const seenFields = new Set();
-    let emptyIndex = 0;
-    for (const item of items || []) {
-      if (!item) continue;
-      if (typeof item === 'string') {
-        const key = LEGACY_KEY_MAP[item] || item;
-        if (seenFields.has(key)) continue;
-        seenFields.add(key);
-        out.push({
-          type: 'field',
-          key,
-          span: defaultSpanForKey(key, columns)
-        });
-        continue;
-      }
-      if (item.type === 'empty') {
-        out.push({
-          type: 'empty',
-          id: typeof item.id === 'string' && item.id ? item.id : `empty-${emptyIndex++}`,
-          span: 1
-        });
-        continue;
-      }
-      const key = typeof item.key === 'string' ? (LEGACY_KEY_MAP[item.key] || item.key) : '';
-      if (!key || seenFields.has(key)) continue;
-      seenFields.add(key);
-      out.push({
-        type: 'field',
-        key,
-        span: normalizeSpan(item.span, defaultSpanForKey(key, columns))
-      });
-    }
-    return out;
-  }
 
   /* Shape-validate persisted settings. Unknown fields are dropped. Missing
    * fields fall back to defaults. Returning a fresh object keeps callers free
@@ -294,17 +432,22 @@
     }
     if (typeof raw.panelFullHeight === 'boolean') out.panelFullHeight = raw.panelFullHeight;
     if (typeof raw.descriptionAutoHeight === 'boolean') out.descriptionAutoHeight = raw.descriptionAutoHeight;
+    if (typeof raw.trackChanges === 'boolean') out.trackChanges = raw.trackChanges;
+    if (typeof raw.activePreset === 'string' && raw.activePreset) out.activePreset = raw.activePreset;
+    if (Array.isArray(raw.collapsedFields)) {
+      out.collapsedFields = fieldLayout.normalizeKeys(raw.collapsedFields).slice(0, fieldLayout.MAX_KEY_FACTS);
+    }
     const hasFieldLayout = Array.isArray(raw.fieldLayout);
     const hasSelectedFields = Array.isArray(raw.selectedFields);
     if (hasFieldLayout) {
-      out.fieldLayout = normalizeFieldLayout(raw.fieldLayout, out.columns);
+      out.fieldLayout = fieldLayout.normalize(raw.fieldLayout, out.columns);
     } else if (hasSelectedFields) {
-      out.fieldLayout = fieldLayoutFromKeys(normalizeFieldKeys(raw.selectedFields), out.columns);
+      out.fieldLayout = fieldLayout.fromKeys(fieldLayout.normalizeKeys(raw.selectedFields), out.columns);
     }
     if (!hasFieldLayout && !hasSelectedFields) {
-      out.fieldLayout = fieldLayoutFromKeys(DEFAULT_FIELDS, out.columns);
+      out.fieldLayout = fieldLayout.fromKeys(DEFAULT_FIELDS, out.columns);
     }
-    out.selectedFields = selectedFieldsFromLayout(out.fieldLayout);
+    out.selectedFields = fieldLayout.keysOf(out.fieldLayout);
     out.version = SETTINGS_VERSION;
     return out;
   }
@@ -331,7 +474,7 @@
       const res = await chrome.storage.sync.get([STORAGE_KEY, ...Object.values(STORAGE_ITEM_KEYS)]);
       return normalize(readRawSettings(res));
     } catch (e) {
-      if (isExtensionContextInvalidatedError(e)) {
+      if (extensionContext.isInvalidated(e)) {
         extensionContextInvalidated = true;
         log.debug('extension context invalidated during read; using defaults');
         return clone(DEFAULTS);
@@ -341,14 +484,16 @@
     }
   }
 
-  async function set(patch) {
+  /* Save changed settings. `alongside` holds other sync items that belong to
+   * the same change and must be saved in the same write. */
+  async function set(patch, alongside = {}) {
     const current = await get();
     const nextPatch = { ...patch };
     if (!Object.prototype.hasOwnProperty.call(nextPatch, 'fieldLayout') && Array.isArray(nextPatch.selectedFields)) {
-      nextPatch.fieldLayout = fieldLayoutFromKeys(normalizeFieldKeys(nextPatch.selectedFields), current.columns);
+      nextPatch.fieldLayout = fieldLayout.fromKeys(fieldLayout.normalizeKeys(nextPatch.selectedFields), current.columns);
     }
     const next = normalize({ ...current, ...nextPatch });
-    const entries = {};
+    const entries = { ...alongside };
     for (const key of SETTING_KEYS) {
       if (!Object.prototype.hasOwnProperty.call(nextPatch || {}, key)) continue;
       if (sameValue(current[key], next[key])) continue;
@@ -363,7 +508,7 @@
       log.debug('saved', merged);
       return merged;
     } catch (e) {
-      if (isExtensionContextInvalidatedError(e)) {
+      if (extensionContext.isInvalidated(e)) {
         extensionContextInvalidated = true;
         log.debug('extension context invalidated during write; skipping persist');
         return next;
@@ -373,10 +518,11 @@
     }
   }
 
+  /* Called for changes to the settings and to the named layouts. */
   function onChange(listener) {
     const handler = (changes, area) => {
       if (area !== 'sync') return;
-      if (!Object.keys(changes).some((key) => STORAGE_WATCH_KEYS.has(key))) {
+      if (!Object.keys(changes).some((key) => STORAGE_WATCH_KEYS.has(key) || key.startsWith(PRESET_KEY_PREFIX))) {
         return;
       }
       get()
@@ -546,7 +692,8 @@
       const stored = await chrome.storage.local.get(DISCOVERY_STORAGE_KEY);
       return normalizeFields(stored[DISCOVERY_STORAGE_KEY]);
     } catch (error) {
-      log.error('read failed, using empty discovery list', error);
+      if (NS.extensionContext.isInvalidated(error)) log.debug('extension reloaded during read');
+      else log.error('read failed, using empty discovery list', error);
       return [];
     }
   }
@@ -558,6 +705,10 @@
         [DISCOVERY_STORAGE_KEY]: clone(normalized)
       });
     } catch (error) {
+      if (NS.extensionContext.isInvalidated(error)) {
+        log.debug('extension reloaded during write; skipping');
+        return normalized;
+      }
       log.error('write failed', error);
       throw error;
     }
@@ -681,46 +832,79 @@
       .replace(/'/g, '&#39;');
   }
 
+  /* Works on raw and on already escaped input: escaping never changes the
+   * characters that decide the scheme or host. A backslash counts as a slash
+   * because browsers treat `/\host` like `//host`. */
   function safeHref(raw) {
     const href = String(raw || '').trim();
     if (/^(https?:|mailto:)/i.test(href)) return href;
-    if (/^\/(?!\/)/.test(href)) return href;
+    if (/^\/(?![/\\])/.test(href)) return href;
     return '#';
   }
 
-  function renderInline(s) {
-    // Inline code first so its contents are protected from further rewriting.
-    const codeSlots = [];
-    s = s.replace(/`([^`]+)`/g, (_, c) => {
-      codeSlots.push(`<code>${c}</code>`);
-      return `\u0000CODE${codeSlots.length - 1}\u0000`;
-    });
+  /* `href` must already be HTML-escaped, which all source text is. */
+  function anchor(href, html) {
+    return `<a href="${href}" target="_blank" rel="noopener noreferrer">${html}</a>`;
+  }
+
+  function countOf(text, ch) {
+    return text.split(ch).length - 1;
+  }
+
+  /* Split a bare URL from the punctuation that merely follows it in a sentence.
+   * Closing brackets stay when the URL itself opened them. */
+  function splitUrlTail(raw) {
+    // Escaped angle brackets and quotes end a URL.
+    let url = raw.split(/&(?:lt|gt|quot|#39);/)[0];
+    for (;;) {
+      if (/[.,:!?*~]$/.test(url)) url = url.slice(0, -1);
+      else if (/;$/.test(url) && !/&[a-z0-9#]+;$/i.test(url)) url = url.slice(0, -1);
+      else if (/\)$/.test(url) && countOf(url, ')') > countOf(url, '(')) url = url.slice(0, -1);
+      else break;
+    }
+    return { url, tail: raw.slice(url.length) };
+  }
+
+  // Order matters: handle strong (**) before em (*).
+  function renderEmphasis(s) {
+    return s
+      .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
+      .replace(/__([^_\n]+)__/g, '<strong>$1</strong>')
+      .replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>')
+      .replace(/(^|[^_\w])_([^_\n]+)_/g, '$1<em>$2</em>')
+      .replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
+  }
+
+  function renderInline(source) {
+    /* Finished HTML is parked in slots and swapped in at the end, so later
+     * rules can never rewrite a URL, an attribute or code. NUL marks a slot and
+     * is stripped from the source first. */
+    const slots = [];
+    const hold = (html) => `\u0000${slots.push(html) - 1}\u0000`;
+    const release = (text) => text.replace(/\u0000(\d+)\u0000/g, (_, i) => release(slots[Number(i)]));
+
+    let s = source.replace(/\u0000/g, '');
+    s = s.replace(/`([^`]+)`/g, (_, code) => hold(`<code>${code}</code>`));
 
     // Links: [text](url)
-    s = s.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (_, text, url) => {
-      return `<a href="${escapeHtml(safeHref(url))}" target="_blank" rel="noopener noreferrer">${text}</a>`;
+    s = s.replace(/\[([^\]]+)\]\(([^)\s\u0000]+)(?:\s+&quot;.*?&quot;)?\)/g, (_, text, url) => (
+      hold(anchor(safeHref(url), renderEmphasis(text)))
+    ));
+
+    // Bare URLs
+    s = s.replace(/(^|[\s(]|&lt;|&quot;)(https?:\/\/[^\s<\u0000]+)/g, (_, before, raw) => {
+      const { url, tail } = splitUrlTail(raw);
+      return before + hold(anchor(url, url)) + tail;
     });
 
-    // Autolinks (bare URLs)
-    s = s.replace(/(^|\s)(https?:\/\/[^\s<]+)/g, (_, pre, url) => {
-      return `${pre}<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${url}</a>`;
-    });
-
-    // Bold, italic, strikethrough. Order matters: handle strong (**) before em (*).
-    s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
-    s = s.replace(/__([^_\n]+)__/g, '<strong>$1</strong>');
-    s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
-    s = s.replace(/(^|[^_\w])_([^_\n]+)_/g, '$1<em>$2</em>');
-    s = s.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
+    s = renderEmphasis(s);
 
     // Preserve every newline inside a paragraph as a hard break. ServiceNow
-     // text fields are free-form — users write one thought per line and
-     // expect those lines to stay distinct.
+    // text fields are free-form — users write one thought per line and
+    // expect those lines to stay distinct.
     s = s.replace(/\n/g, '<br>\n');
 
-    // Restore inline code placeholders.
-    s = s.replace(/\u0000CODE(\d+)\u0000/g, (_, i) => codeSlots[Number(i)]);
-    return s;
+    return release(s);
   }
 
   /* Collect list items starting at `start`. `markerRe` matches the current
@@ -1001,7 +1185,65 @@
     return writePlain(doc, String(text));
   }
 
-  NS.clipboard = { copyDescription };
+  /* Copy text that already exists as both Markdown and HTML. */
+  function copyOverview({ markdown, html }, format) {
+    return format === 'rich' ? writeRich(document, markdown, html) : writePlain(document, markdown);
+  }
+
+  NS.clipboard = { copyDescription, copyOverview };
+})(typeof self !== 'undefined' ? self : globalThis);
+
+/* src/shared/overview-export.js */
+/* Turns the overview into text for an e-mail, a chat or a document.
+ *
+ * Markdown and HTML are built side by side from the same list. Running the
+ * Markdown through the renderer instead would treat every value as markup, so
+ * a name like `snake_case_name` would lose its underscores. */
+(function (root) {
+  'use strict';
+  const NS = (root.SNCRM = root.SNCRM || {});
+  const LINK_TEXT = 'Open in ServiceNow';
+
+  /* `fields`: filled-in fields in display order, as { label, text, long, href }.
+   * `long` marks Markdown text, which gets a heading of its own. */
+  function build({ fields, link }) {
+    const { escapeHtml, render } = NS.markdown;
+    const markdown = [];
+    const html = [];
+    let list = null;
+
+    const endList = () => {
+      if (!list) return;
+      markdown.push(list.map((f) => `- **${f.label}:** ${f.text}`).join('\n'));
+      html.push(`<ul>${list.map((f) => {
+        const value = f.href
+          ? `<a href="${escapeHtml(f.href)}">${escapeHtml(f.text)}</a>`
+          : escapeHtml(f.text);
+        return `<li><strong>${escapeHtml(f.label)}:</strong> ${value}</li>`;
+      }).join('')}</ul>`);
+      list = null;
+    };
+
+    for (const field of fields) {
+      if (!field.long) {
+        list = list || [];
+        list.push({ ...field, text: field.text.replace(/\s+/g, ' ').trim() });
+        continue;
+      }
+      endList();
+      markdown.push(`### ${field.label}`, field.text.trim());
+      html.push(`<h3>${escapeHtml(field.label)}</h3>`, render(field.text));
+    }
+    endList();
+
+    if (link) {
+      markdown.push(`[${LINK_TEXT}](${link})`);
+      html.push(`<p><a href="${escapeHtml(link)}">${LINK_TEXT}</a></p>`);
+    }
+    return { markdown: markdown.join('\n\n'), html: html.join('\n') };
+  }
+
+  NS.overviewExport = { build };
 })(typeof self !== 'undefined' ? self : globalThis);
 
 /* src/shared/dates.js */
@@ -1009,37 +1251,36 @@
   'use strict';
   const NS = (root.SNCRM = root.SNCRM || {});
 
+  /* `new Date(2026, 1, 31)` silently becomes 3 March, so check that every part
+   * survived. */
+  function strictDate(y, mo, d, hh, mm, ss) {
+    const parts = [y, mo, d, hh || 0, mm || 0, ss || 0].map(Number);
+    const [year, month, day, hour, minute, second] = parts;
+    const date = new Date(year, month - 1, day, hour, minute, second);
+    const same = date.getFullYear() === year &&
+      date.getMonth() === month - 1 &&
+      date.getDate() === day &&
+      hour < 24 && minute < 60 && second < 60;
+    return same ? date : null;
+  }
+
   /* Parse common ServiceNow date formats. Handles:
    *   - DD.MM.YYYY            (e.g. 30.04.2026)
    *   - DD.MM.YYYY HH:MM[:SS] (e.g. 16.04.2026 14:00:00)
    *   - DD/MM/YYYY            (locale variant)
    *   - YYYY-MM-DD[ HH:MM:SS] (ISO-ish)
-   * Returns a Date in local time, or null if unparseable. */
+   * Returns a Date in local time, or null if unparseable or not a real date. */
   function parseSnDate(value) {
     if (!value || typeof value !== 'string') return null;
     const s = value.trim();
 
     // DD.MM.YYYY [HH:MM[:SS]] or DD/MM/YYYY [HH:MM[:SS]]
     let m = /^(\d{1,2})[./-](\d{1,2})[./-](\d{4})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?$/.exec(s);
-    if (m) {
-      const [, d, mo, y, hh, mm, ss] = m;
-      const date = new Date(
-        Number(y), Number(mo) - 1, Number(d),
-        Number(hh || 0), Number(mm || 0), Number(ss || 0)
-      );
-      return isNaN(date.getTime()) ? null : date;
-    }
+    if (m) return strictDate(m[3], m[2], m[1], m[4], m[5], m[6]);
 
     // YYYY-MM-DD [HH:MM:SS]
     m = /^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?$/.exec(s);
-    if (m) {
-      const [, y, mo, d, hh, mm, ss] = m;
-      const date = new Date(
-        Number(y), Number(mo) - 1, Number(d),
-        Number(hh || 0), Number(mm || 0), Number(ss || 0)
-      );
-      return isNaN(date.getTime()) ? null : date;
-    }
+    if (m) return strictDate(m[1], m[2], m[3], m[4], m[5], m[6]);
     return null;
   }
 
@@ -1261,6 +1502,10 @@
     return isDetectedKey(key) ? key.slice('detected:'.length) : '';
   }
 
+  /* Only deadlines count down. A start or creation date in the past is normal,
+   * not overdue. */
+  const DEADLINE_RE = /\b(due|deadline|close)\b/i;
+
   function createFieldMeta(field, source = 'static') {
     const serviceNowName = String(
       field.serviceNowName ||
@@ -1273,13 +1518,16 @@
       field.key ||
       (source === 'detected' ? detectedKeyFor(serviceNowName) : serviceNowName)
     ).trim();
+    const renderAs = field.renderAs || 'text';
     return {
       ...field,
       key,
       label,
       aliases: normalizeAliases(field.aliases, label),
       group: field.group || (source === 'detected' ? 'Detected Field Changes' : 'Other'),
-      renderAs: field.renderAs || 'text',
+      renderAs,
+      countdown: renderAs === 'date' &&
+        DEADLINE_RE.test(`${label} ${friendlyDetectedLabel(serviceNowName)}`),
       source,
       serviceNowName,
       hint: serviceNowName,
@@ -1423,11 +1671,412 @@
   };
 })(typeof self !== 'undefined' ? self : globalThis);
 
+/* src/shared/presets.js */
+/* Named layouts ("presets").
+ *
+ * The settings always hold the layout in use: `fieldLayout` and `columns`.
+ * A preset is a stored copy of those two. Leaving a layout saves the copy,
+ * choosing one copies it back, so nothing that draws the panel has to know
+ * about presets.
+ *
+ * Until there is a second layout, the first exists only in the settings. Each
+ * preset has a sync item of its own, in a short form, because Chrome allows
+ * 8 KB per item: { name, order, columns, items: ['account:1', '-', …] }. */
+(function (root) {
+  'use strict';
+  const NS = (root.SNCRM = root.SNCRM || {});
+  const { PRESET_KEY_PREFIX } = NS.constants;
+  const { fieldLayout, extensionContext } = NS;
+  const log = NS.log.make('presets');
+  const MAX_PRESETS = 10;
+  const MAX_NAME_LENGTH = 40;
+  const DEFAULT_NAME = 'My layout';
+  const DEFAULT_COLUMNS = 3;
+  const EMPTY_CELL = '-';
+  const TEAMS = Object.freeze(['APPS', 'DPS', 'Advisory']);
+  const TEMPLATE_START = ['account', 'opportunity_name', 'stage', 'due_date', 'close_date', 'bid_room'];
+  const TEMPLATE_END = ['description', 'next_step'];
+
+  function compact(layout) {
+    return layout.map((item) => (item.type === 'empty' ? EMPTY_CELL : `${item.key}:${item.span}`));
+  }
+
+  function expand(items, columns) {
+    return fieldLayout.normalize(items.flatMap((item) => {
+      if (item === EMPTY_CELL) return [{ type: 'empty' }];
+      // The key itself may contain a colon: `detected:partner_focus:2`.
+      const match = typeof item === 'string' ? /^(.+):(\d+)$/.exec(item) : null;
+      if (!match) return [];
+      return [{ type: 'field', key: NS.fieldRegistry.canonicalKey(match[1]), span: Number(match[2]) }];
+    }), columns);
+  }
+
+  function cleanName(name) {
+    return String(name || '').replace(/\s+/g, ' ').trim().slice(0, MAX_NAME_LENGTH).trim();
+  }
+
+  function uniqueName(name, others) {
+    const taken = new Set(others.map((preset) => preset.name));
+    if (!taken.has(name)) return name;
+    const base = name.replace(/ \d+$/, '').slice(0, MAX_NAME_LENGTH - 3);
+    let number = 2;
+    while (taken.has(`${base} ${number}`)) number += 1;
+    return `${base} ${number}`;
+  }
+
+  function parse(id, raw) {
+    if (!raw || typeof raw.name !== 'string' || !Array.isArray(raw.items)) return null;
+    const columns = [2, 3, 4].includes(raw.columns) ? raw.columns : DEFAULT_COLUMNS;
+    return {
+      id,
+      name: cleanName(raw.name) || DEFAULT_NAME,
+      order: Number.isFinite(raw.order) ? raw.order : 0,
+      columns,
+      layout: expand(raw.items, columns)
+    };
+  }
+
+  function itemFor({ id, name, order, columns, layout }) {
+    return { [PRESET_KEY_PREFIX + id]: { name, order, columns, items: compact(layout) } };
+  }
+
+  async function readStored() {
+    try {
+      const items = await chrome.storage.sync.get(null);
+      return Object.keys(items)
+        .filter((key) => key.startsWith(PRESET_KEY_PREFIX))
+        .map((key) => parse(key.slice(PRESET_KEY_PREFIX.length), items[key]))
+        .filter(Boolean);
+    } catch (error) {
+      if (!extensionContext.isInvalidated(error)) log.error('read failed, showing one layout', error);
+      return [];
+    }
+  }
+
+  /* All layouts in order, and the one in use, which is always among them. */
+  async function list() {
+    const [settings, all] = await Promise.all([NS.storage.get(), readStored()]);
+    let active = all.find((preset) => preset.id === settings.activePreset);
+    if (!active) {
+      active = { id: settings.activePreset, name: uniqueName(DEFAULT_NAME, all), order: 0 };
+      all.push(active);
+    }
+    // The settings are newer than the stored copy.
+    active.columns = settings.columns;
+    active.layout = settings.fieldLayout;
+    all.sort((a, b) => a.order - b.order || a.name.localeCompare(b.name));
+    return { all, active };
+  }
+
+  /* Put a layout in use. `items` are saved in the same write, so no other page
+   * ever sees one without the other. */
+  function activate(preset, items) {
+    return NS.storage.set({
+      activePreset: preset.id,
+      columns: preset.columns,
+      fieldLayout: preset.layout,
+      selectedFields: fieldLayout.keysOf(preset.layout)
+    }, items);
+  }
+
+  async function switchTo(id) {
+    const { all, active } = await list();
+    const target = all.find((preset) => preset.id === id);
+    if (!target) return false;
+    if (target !== active) await activate(target, itemFor(active));
+    return true;
+  }
+
+  function templateFor(team) {
+    const keys = NS.fieldRegistry.STATIC_FIELDS
+      .filter((field) => field.group === `${team} Status`)
+      .map((field) => field.key);
+    return fieldLayout.fromKeys([...TEMPLATE_START, ...keys, ...TEMPLATE_END], DEFAULT_COLUMNS);
+  }
+
+  /* Add a layout and put it in use. `source` is a team name, or anything else
+   * for a copy of the layout in use. */
+  async function create(source) {
+    const { all, active } = await list();
+    if (all.length >= MAX_PRESETS) return false;
+    const fromTeam = TEAMS.includes(source);
+    const preset = {
+      id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+      name: uniqueName(fromTeam ? source : active.name, all),
+      order: Math.max(...all.map((other) => other.order)) + 1,
+      columns: fromTeam ? DEFAULT_COLUMNS : active.columns,
+      layout: fromTeam ? templateFor(source) : active.layout
+    };
+    await activate(preset, { ...itemFor(active), ...itemFor(preset) });
+    return true;
+  }
+
+  async function rename(id, name) {
+    const { all } = await list();
+    const preset = all.find((other) => other.id === id);
+    const wanted = cleanName(name);
+    if (!preset || !wanted || wanted === preset.name) return;
+    const others = all.filter((other) => other !== preset);
+    await NS.storage.set({}, itemFor({ ...preset, name: uniqueName(wanted, others) }));
+  }
+
+  async function remove(id) {
+    const { all, active } = await list();
+    const index = all.findIndex((preset) => preset.id === id);
+    if (index === -1 || all.length < 2) return;
+    if (all[index] === active) await activate(all[index - 1] || all[index + 1], {});
+    await chrome.storage.sync.remove(PRESET_KEY_PREFIX + id);
+  }
+
+  NS.presets = { MAX_PRESETS, list, switchTo, create, rename, remove };
+})(typeof self !== 'undefined' ? self : globalThis);
+
+/* src/shared/visit-history.js */
+/* Remembers what each opportunity looked like, to show what changed since the
+ * last visit. Everything stays in `chrome.storage.local` on this computer.
+ *
+ * One entry per host and record:
+ *   now     the values seen most recently
+ *   at      when the record was last on screen
+ *   base    the values at the end of the previous visit; `now` is compared
+ *           with these
+ *   baseAt  when that visit ended
+ *
+ * A visit ends after 30 minutes away, so reloading keeps the marks. */
+(function (root) {
+  'use strict';
+  const NS = (root.SNCRM = root.SNCRM || {});
+  const { extensionContext } = NS;
+  const log = NS.log.make('visits');
+  const KEY_PREFIX = 'sncrm.visit.v1.';
+  const MINUTE_MS = 60 * 1000;
+  const BREAK_MS = 30 * MINUTE_MS;
+  const SAVE_EVERY_MS = 5 * MINUTE_MS;
+  const MAX_RECORDS = 200;
+  const MAX_AGE_MS = 90 * 24 * 60 * MINUTE_MS;
+  const MAX_TEXT_LENGTH = 120;
+  /* A value counts once it has stayed the same this long. A blank field looks
+   * the same as one that has not loaded yet, so it needs to stay blank for as
+   * long as the panel waits for slow fields. */
+  const VALUE_SETTLE_MS = 3000;
+  const BLANK_SETTLE_MS = 30 * 1000;
+  // Longest the previous record's form may stay up after moving to another.
+  const OLD_FORM_MS = 30 * 1000;
+
+  /* Tells texts apart without keeping them (cyrb53, a public-domain hash). */
+  function fingerprint(text) {
+    let a = 0xdeadbeef;
+    let b = 0x41c6ce57;
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i);
+      a = Math.imul(a ^ code, 2654435761);
+      b = Math.imul(b ^ code, 1597334677);
+    }
+    a = Math.imul(a ^ (a >>> 16), 2246822507) ^ Math.imul(b ^ (b >>> 13), 3266489909);
+    b = Math.imul(b ^ (b >>> 16), 2246822507) ^ Math.imul(a ^ (a >>> 13), 3266489909);
+    return (4294967296 * (2097151 & b) + (a >>> 0)).toString(36);
+  }
+
+  /* What to keep of a value: short text as it is, long text as { hash }. */
+  function keep(text, isLong) {
+    const line = String(text || '').replace(/\s+/g, ' ').trim();
+    if (!line || (!isLong && line.length <= MAX_TEXT_LENGTH)) return line;
+    return { hash: fingerprint(line) };
+  }
+
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const isPlainObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+  const isHidden = () => document.visibilityState === 'hidden';
+
+  function parse(raw) {
+    if (!isPlainObject(raw) || !Number.isFinite(raw.at) || !isPlainObject(raw.now)) return null;
+    return {
+      at: raw.at,
+      now: raw.now,
+      base: isPlainObject(raw.base) ? raw.base : {},
+      baseAt: Number.isFinite(raw.baseAt) ? raw.baseAt : 0
+    };
+  }
+
+  function report(what, error) {
+    if (extensionContext.isInvalidated(error)) log.debug(`extension reloaded during ${what}`);
+    else log.error(`${what} failed`, error);
+  }
+
+  async function read(key) {
+    try {
+      return parse((await chrome.storage.local.get(key))[key]);
+    } catch (error) {
+      report('read', error);
+      return null;
+    }
+  }
+
+  async function write(key, entry) {
+    try {
+      await chrome.storage.local.set({ [key]: entry });
+    } catch (error) {
+      report('write', error);
+    }
+  }
+
+  async function prune() {
+    try {
+      const items = await chrome.storage.local.get(null);
+      const oldest = Date.now() - MAX_AGE_MS;
+      const newestFirst = Object.keys(items)
+        .filter((key) => key.startsWith(KEY_PREFIX))
+        .map((key) => ({ key, at: (parse(items[key]) || { at: 0 }).at }))
+        .sort((a, b) => b.at - a.at);
+      const expired = newestFirst.filter(({ at }, index) => index >= MAX_RECORDS || at < oldest);
+      if (expired.length) await chrome.storage.local.remove(expired.map(({ key }) => key));
+    } catch (error) {
+      report('cleanup', error);
+    }
+  }
+
+  async function clear() {
+    const items = await chrome.storage.local.get(null);
+    await chrome.storage.local.remove(Object.keys(items).filter((key) => key.startsWith(KEY_PREFIX)));
+  }
+
+  /* Follows the record on screen. `onReady` is called when the history of the
+   * record has been read and `observe` can start to report changes. */
+  function createTracker({ onReady }) {
+    let key = null;
+    let entry = null;        // null until read
+    let opening = 0;
+    let seen = {};           // { [field]: { value, since } }
+    let shown = '';          // the form as last observed
+    let left = null;         // the record before this one: { key, shown, at }
+    let savedAt = 0;
+    let dirty = false;
+    let pruned = false;
+
+    async function begin() {
+      const mine = ++opening;
+      const wanted = key;
+      entry = null;
+      seen = {};
+      const stored = await read(wanted);
+      if (mine !== opening) return;
+      const now = Date.now();
+      if (!stored) entry = { at: now, now: {}, base: {}, baseAt: 0 };
+      else if (now - stored.at > BREAK_MS) entry = { at: now, now: { ...stored.now }, base: stored.now, baseAt: stored.at };
+      else entry = stored;
+      savedAt = 0;
+      dirty = false;
+      onReady();
+    }
+
+    function save() {
+      savedAt = entry.at;
+      dirty = false;
+      const written = write(key, entry);
+      if (pruned) return;
+      pruned = true;
+      written.then(prune);
+    }
+
+    function onStorageChange(changes, area) {
+      // Cleared in the settings: this visit becomes the first one.
+      if (area === 'local' && changes[key] && changes[key].newValue === undefined) begin();
+    }
+
+    function open(record) {
+      const next = KEY_PREFIX + record;
+      if (next === key) return;
+      close();
+      key = next;
+      pruned = false;
+      try { chrome.storage.onChanged.addListener(onStorageChange); } catch { /* the extension is gone */ }
+      begin();
+    }
+
+    /* The tab was hidden: from here on, the user is away. */
+    function pause() {
+      if (!entry) return;
+      entry.at = Date.now();
+      save();
+    }
+
+    function close() {
+      if (!key) return;
+      try { chrome.storage.onChanged.removeListener(onStorageChange); } catch { /* already disconnected */ }
+      if (entry) {
+        if (!isHidden()) entry.at = Date.now();
+        if (dirty || entry.at !== savedAt) save();
+      }
+      left = { key, shown, at: Date.now() };
+      opening += 1;
+      key = null;
+      entry = null;
+      shown = '';
+    }
+
+    function changesIn(values) {
+      const changes = {};
+      for (const field of Object.keys(values)) {
+        if (!(field in entry.base) || !(field in entry.now)) continue;
+        if (!same(entry.now[field], entry.base[field])) {
+          changes[field] = { from: entry.base[field], since: entry.baseAt };
+        }
+      }
+      return changes;
+    }
+
+    /* `values`: what the form shows now, as { [field]: keep(…) }, without
+     * fields that are not on it. `name`: the name of the opportunity on the
+     * form, which may not be among them. Returns the changes to mark, and in how many
+     * milliseconds to look again when some values have yet to settle. */
+    function observe(values, name) {
+      if (!entry) return { changes: {}, checkAgainIn: 0 };
+      if (isHidden()) return { changes: changesIn(values), checkAgainIn: 0 };
+      const now = Date.now();
+      if (now - entry.at > BREAK_MS) {
+        begin();
+        return { changes: {}, checkAgainIn: 0 };
+      }
+      shown = JSON.stringify([name, values]);
+      // After moving to another record, the old form can stay up for a while.
+      // Two records can also look alike, so that is only assumed for so long.
+      if (left && left.key !== key && left.shown === shown) {
+        const wait = left.at + OLD_FORM_MS - now;
+        if (wait > 0) return { changes: {}, checkAgainIn: wait };
+      }
+      left = null;
+      entry.at = now;
+
+      let checkAgainIn = 0;
+      const before = seen;
+      seen = {};
+      for (const [field, value] of Object.entries(values)) {
+        const known = before[field];
+        seen[field] = known && same(known.value, value) ? known : { value, since: now };
+        const wait = seen[field].since + (value === '' ? BLANK_SETTLE_MS : VALUE_SETTLE_MS) - now;
+        if (wait > 0) {
+          checkAgainIn = checkAgainIn ? Math.min(checkAgainIn, wait) : wait;
+        } else if (!same(entry.now[field], value)) {
+          entry.now[field] = value;
+          dirty = true;
+        }
+      }
+      if (dirty || now - savedAt > SAVE_EVERY_MS) save();
+      return { changes: changesIn(values), checkAgainIn };
+    }
+
+    return { open, pause, close, observe };
+  }
+
+  NS.visitHistory = { keep, clear, createTracker };
+})(typeof self !== 'undefined' ? self : globalThis);
+
 /* src/content/extractors.js */
 (function (root) {
   'use strict';
   const NS = (root.SNCRM = root.SNCRM || {});
   const log = NS.log.make('extract');
+  const { parentElementOrHost, textOf } = NS.dom;
   const {
     byKey,
     findByLabel,
@@ -1520,13 +2169,6 @@
     return results;
   }
 
-  function parentElementOrHost(node) {
-    if (!node) return null;
-    if (node.parentElement) return node.parentElement;
-    const rootNode = node.getRootNode && node.getRootNode();
-    return rootNode && rootNode.host instanceof Element ? rootNode.host : null;
-  }
-
   function ancestorElements(node, stopEl) {
     const out = [];
     let cur = node instanceof Element ? node : parentElementOrHost(node);
@@ -1536,12 +2178,6 @@
       cur = parentElementOrHost(cur);
     }
     return out;
-  }
-
-  function textOf(el) {
-    if (!el) return '';
-    const t = (el.innerText || el.textContent || '').replace(NBSP_RE, ' ');
-    return t.replace(WHITESPACE_RE, ' ').trim();
   }
 
   function matchesSelector(el, selector) {
@@ -1629,6 +2265,7 @@
       byDataFieldName: new Map(),
       byDataName: new Map(),
       sectionByElement: new WeakMap(),
+      sectionHeaderByElement: new WeakMap(),
       ariaLabelsByFieldKey: new Map(),
       ariaRefsById: new Map(),
       labelsByForId: new Map(),
@@ -1640,14 +2277,17 @@
     };
 
     let currentSection = '';
+    let currentHeader = null;
     for (const el of deepTraversalFor(rootEl)) {
       if (!(el instanceof Element)) continue;
 
       if (matchesSelector(el, SECTION_HEADER_SELECTOR)) {
         const sectionName = normalizeText(textOf(el));
         if (sectionName) currentSection = sectionName;
-      } else if (currentSection) {
-        context.sectionByElement.set(el, currentSection);
+        currentHeader = el;
+      } else {
+        if (currentSection) context.sectionByElement.set(el, currentSection);
+        if (currentHeader) context.sectionHeaderByElement.set(el, currentHeader);
       }
 
       const name = el.getAttribute('name');
@@ -1708,7 +2348,7 @@
   }
 
   function pushTextPart(out, seen, value) {
-    const text = textOf(value);
+    const text = typeof value === 'string' ? normalizeText(value) : textOf(value);
     const normalized = normalizeText(text);
     if (!normalized || seen.has(normalized)) return;
     seen.add(normalized);
@@ -2408,6 +3048,8 @@
    * rendered text is empty. */
   function readComponentValue(el) {
     if (!el || !isVisible(el)) return '';
+    // The text inside a plain control is its initial value, not the current one.
+    if (/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) return readValueFrom(el);
     const badges = badgeItemsFrom(el);
     if (badges.length) return badgeHit(badges);
     const text = textOf(el);
@@ -2433,6 +3075,14 @@
     return candidates.includes(norm);
   }
 
+  /* Keep separate pills separate: joining them loses the boundaries as soon as
+   * a name contains a comma. */
+  function foundResult(key, hit, source) {
+    const result = { key, found: true, value: hit.value, source };
+    if (Array.isArray(hit.badges) && hit.badges.length) result.badges = hit.badges;
+    return result;
+  }
+
   function extractField(rootEl, key, context = extractionContextFor(rootEl)) {
     const field = byKey[key];
     if (!field) return { key, found: false, value: '', source: 'unknown-key' };
@@ -2445,7 +3095,7 @@
           continue;
         }
         log.debug(`found ${key} via ${hit.source}`);
-        return { key, found: true, value: hit.value, source: hit.source };
+        return foundResult(key, hit, hit.source);
       } catch (e) {
         log.debug(`strategy threw for ${key}`, e && e.message);
       }
@@ -2459,7 +3109,7 @@
           if (!hit || !hit.value) continue;
           if (looksLikeOwnLabel(field, hit.value)) continue;
           log.debug(`found ${key} via body fallback ${hit.source}`);
-          return { key, found: true, value: hit.value, source: `body-fallback:${hit.source}` };
+          return foundResult(key, hit, `body-fallback:${hit.source}`);
         } catch (e) {
           log.debug(`body fallback strategy threw for ${key}`, e && e.message);
         }
@@ -2476,6 +3126,37 @@
     return out;
   }
 
+  /* Find the field itself on the form, whether or not it has a value. Uses the
+   * same index and order of trust as extraction. Returns
+   *   { el, visible, header }  — `header` is the section heading above it —
+   * or null when the form does not contain the field. */
+  function locateField(rootEl, key) {
+    const field = byKey[key];
+    const context = field && extractionContextFor(rootEl);
+    if (!context) return null;
+    const found = [];
+    const add = (map, name) => { if (name) found.push(...(map.get(name) || [])); };
+    for (const name of [field.key, field.hint]) {
+      add(context.byName, name);
+      add(context.byDataField, name);
+      add(context.byDataFieldName, name);
+      add(context.byDataName, name);
+    }
+    for (const label of context.ariaLabelsByFieldKey.get(key) || []) add(context.ariaRefsById, label.id);
+    for (const label of context.labelsForByFieldKey.get(key) || []) add(context.elementsById, label.getAttribute('for'));
+    for (const dt of context.dtsByFieldKey.get(key) || []) found.push(dt.nextElementSibling || dt);
+    for (const map of [context.labelTextByFieldKey, context.linkLabelByFieldKey]) {
+      for (const label of map.get(key) || []) found.push(label.nextElementSibling || label);
+    }
+
+    const visible = found.find(isVisible);
+    const el = visible || found[0];
+    if (el) return { el, visible: Boolean(visible), header: context.sectionHeaderByElement.get(el) || null };
+    // Links can sit outside the record's own container; extraction looks there too.
+    const body = rootEl.ownerDocument.body;
+    return field.renderAs === 'link' && rootEl !== body ? locateField(body, key) : null;
+  }
+
   /* Detect whether the record content looks hydrated enough to try extracting.
    * We require at least one visible field probe inside the resolved scope so
    * generic labels elsewhere in the page cannot mark the record as ready. */
@@ -2487,6 +3168,7 @@
   NS.extractors = {
     extractField,
     extractAll,
+    locateField,
     discoverFields,
     isHydrated,
     deepQueryAll,
@@ -2533,6 +3215,7 @@
   'use strict';
   const NS = (root.SNCRM = root.SNCRM || {});
   const log = NS.log.make('desc');
+  const { parentElementOrHost, textOf } = NS.dom;
   const storage = NS.storage;
   const FIELD_CLASS = 'sncrm-original-description-field';
   const FLOW_CLASS = 'sncrm-original-description-flow';
@@ -2586,25 +3269,15 @@
   // mounts are removed even across shadow roots, which document.querySelector
   // cannot see.
   const mountedCopyRows = new Set();
-  let activeResizeObserver = null;
   let preferredEditorHeight = null;
+  // Stored height seen by the last apply(), to tell a change made elsewhere
+  // (settings page, another tab) from our own not-yet-saved adjustment.
+  let lastStoredHeight = null;
+  let stopNativeResizeWatch = null;
   let saveHeightTimer = null;
   let dragState = null;
   let dragFrameHandle = null;
   let pendingDragHeight = null;
-
-  function parentElementOrHost(node) {
-    if (!node) return null;
-    if (node.parentElement) return node.parentElement;
-    const rootNode = node.getRootNode && node.getRootNode();
-    return rootNode && rootNode.host instanceof Element ? rootNode.host : null;
-  }
-
-  function textOf(el) {
-    if (!el) return '';
-    const t = (el.innerText || el.textContent || '').replace(/\u00A0/g, ' ');
-    return t.replace(/\s+/g, ' ').trim();
-  }
 
   function matchesEditor(node) {
     if (!node || !(node instanceof Element)) return false;
@@ -3019,14 +3692,9 @@
   function normalizeMode(settings) {
     const storedHeight = normalizeStoredHeight(settings && settings.originalDescriptionHeight);
     const stylingEnabled = Boolean(settings && settings.enhanceOriginalDescription === true);
-    const sizingEnabled = Boolean(settings && (settings.largeOriginalDescription === true || storedHeight != null));
-    return {
-      active: Boolean(settings && (stylingEnabled || sizingEnabled)),
-      stylingEnabled,
-      sizingEnabled,
-      isLarge: Boolean(settings && settings.largeOriginalDescription === true),
-      storedHeight
-    };
+    const isLarge = Boolean(settings && settings.largeOriginalDescription === true);
+    // A stored height adjusts an enhanced field; it never switches one on.
+    return { active: stylingEnabled || isLarge, stylingEnabled, isLarge, storedHeight };
   }
 
   function sameMode(a, b) {
@@ -3034,7 +3702,6 @@
       a &&
       b &&
       a.stylingEnabled === b.stylingEnabled &&
-      a.sizingEnabled === b.sizingEnabled &&
       a.isLarge === b.isLarge
     );
   }
@@ -3187,6 +3854,53 @@
     persistHeightDebounced(clamped);
   }
 
+  /* Forget the chosen height and size the field from its content again. */
+  function resetToAutomaticHeight() {
+    if (saveHeightTimer) { clearTimeout(saveHeightTimer); saveHeightTimer = null; }
+    preferredEditorHeight = null;
+    if (activeTarget && activeMode) applyLayoutStyles(activeTarget, activeMode);
+    storage.set({ originalDescriptionHeight: null }).catch(() => {
+      log.debug('failed to clear original description height');
+    });
+  }
+
+  /* The browser's own resize corner reports nothing but size changes, and
+   * ServiceNow, window resizes and the first observer callback change the size
+   * too. Only a size change while the pointer is held on the field is the
+   * user's choice. */
+  function watchNativeResize(editorEl) {
+    if (typeof ResizeObserver === 'undefined') return () => {};
+    const view = editorEl.ownerDocument.defaultView || root;
+    let held = false;
+    let startHeight = 0;
+    const measure = (entry) => inlineHeightOf(editorEl) || resizeObserverHeight(entry, editorEl);
+    const onDown = () => {
+      held = true;
+      startHeight = measure();
+    };
+    const onUp = () => {
+      if (!held) return;
+      held = false;
+      const height = measure();
+      if (height >= MIN_RESIZE_EDITOR_HEIGHT && height !== startHeight) commitHeight(height);
+    };
+    const observer = new ResizeObserver((entries) => {
+      if (!held || !activeTarget || activeTarget.editorEl !== editorEl) return;
+      const height = measure(entries && entries[0]);
+      if (height >= MIN_RESIZE_EDITOR_HEIGHT && height !== startHeight) commitHeight(height);
+    });
+    observer.observe(editorEl);
+    editorEl.addEventListener('pointerdown', onDown);
+    view.addEventListener('pointerup', onUp, true);
+    view.addEventListener('pointercancel', onUp, true);
+    return () => {
+      observer.disconnect();
+      editorEl.removeEventListener('pointerdown', onDown);
+      view.removeEventListener('pointerup', onUp, true);
+      view.removeEventListener('pointercancel', onUp, true);
+    };
+  }
+
   function setLiveHeight(nextHeight) {
     const clamped = clampHeight(nextHeight);
     if (activeTarget) {
@@ -3226,11 +3940,13 @@
     if (dragState.pointerId !== undefined && event.pointerId !== dragState.pointerId) return;
     const delta = event.clientY - dragState.startY;
     const finalHeight = clampHeight(dragState.startHeight + delta);
+    const moved = delta !== 0;
     try { activeHandle.releasePointerCapture(dragState.pointerId); } catch (_) {}
     activeHandle.classList.remove('is-dragging');
     dragState = null;
     clearPendingDragHeight();
-    commitHeight(finalHeight);
+    // A plain click, or half of a double-click, is not a resize.
+    if (moved) commitHeight(finalHeight);
   }
 
   function onHandleKeyDown(event) {
@@ -3257,12 +3973,14 @@
     handle.setAttribute('aria-orientation', 'horizontal');
     handle.setAttribute('aria-label', 'Resize Description field');
     handle.setAttribute('tabindex', '0');
+    handle.setAttribute('title', 'Drag to resize. Double-click for automatic height.');
     row.appendChild(handle);
     handle.addEventListener('pointerdown', onHandlePointerDown);
     handle.addEventListener('pointermove', onHandlePointerMove);
     handle.addEventListener('pointerup', onHandlePointerEnd);
     handle.addEventListener('pointercancel', onHandlePointerEnd);
     handle.addEventListener('keydown', onHandleKeyDown);
+    handle.addEventListener('dblclick', resetToAutomaticHeight);
     return { row, handle };
   }
 
@@ -3376,7 +4094,7 @@
     removeAllMountedCopyRows();
     // Belt-and-braces: sweep any stragglers from earlier bundle instances that
     // are still in the document's light DOM.
-    for (const stray of document.querySelectorAll('.' + COPY_ROW_CLASS)) {
+    for (const stray of document.querySelectorAll(`.${COPY_ROW_CLASS}, .${RESIZE_ROW_CLASS}`)) {
       stray.remove();
     }
     activeCopyRow = null;
@@ -3385,9 +4103,9 @@
 
   function clear() {
     flushPendingHeightSave();
-    if (activeResizeObserver) {
-      activeResizeObserver.disconnect();
-      activeResizeObserver = null;
+    if (stopNativeResizeWatch) {
+      stopNativeResizeWatch();
+      stopNativeResizeWatch = null;
     }
     removeHandle();
     removeCopyButton();
@@ -3427,10 +4145,11 @@
     const sameTarget = activeTarget && activeTarget.editorEl === target.editorEl;
     if (!sameTarget || !sameMode(activeMode, mode)) clear();
 
-    // Stored value wins on initial apply for this session. Once preferred is
-    // set (from storage OR from a completed handle interaction), it stays.
-    if (mode.storedHeight != null || preferredEditorHeight == null) {
+    // Follow the stored height when it changes, including back to automatic.
+    // Otherwise keep this session's height, which may not be saved yet.
+    if (mode.storedHeight !== lastStoredHeight && !saveHeightTimer) {
       preferredEditorHeight = mode.storedHeight;
+      lastStoredHeight = mode.storedHeight;
     }
 
     const { editorEl, shadowRoot } = target;
@@ -3459,26 +4178,7 @@
 
     if (!activeCopyButton) mountCopyButton(target);
 
-    // Observe native resize-corner drags. Height is set without !important so
-    // the browser's own resize drag can update element.style.height freely.
-    // When the ResizeObserver fires we treat any height change as the new user
-    // preference and persist it — the custom-handle and keyboard paths also
-    // call commitHeight which calls persistHeightDebounced, so all resize
-    // mechanisms converge on the same persistence path.
-    if (!activeResizeObserver && typeof ResizeObserver !== 'undefined' && target.editorEl) {
-      const observed = target.editorEl;
-      const ro = new ResizeObserver((entries) => {
-        if (!activeTarget || activeTarget.editorEl !== observed) { ro.disconnect(); return; }
-        const h = resizeObserverHeight(entries && entries[0], observed);
-        if (h >= MIN_RESIZE_EDITOR_HEIGHT) {
-          // commitHeight syncs preferredEditorHeight, editorEl height,
-          // surfaceEl min-height, and debounce-persists in one place.
-          commitHeight(h);
-        }
-      });
-      ro.observe(observed);
-      activeResizeObserver = ro;
-    }
+    if (!stopNativeResizeWatch) stopNativeResizeWatch = watchNativeResize(editorEl);
 
     log.debug('enhanced original description field', {
       large: mode.isLarge,
@@ -3500,9 +4200,6 @@
   const { PANEL_ID } = NS.constants;
   const { byKey } = NS.fieldRegistry;
 
-  // Single source of truth for the toggle button label. Shared between initial
-  // render (buildShell) and the click handler in controller.js so the text
-  // never diverges between code paths.
   const TOGGLE_SHOW = 'Expand';
   const TOGGLE_HIDE = 'Collapse';
   const MOBILE_MAX_WIDTH = 720;
@@ -3517,19 +4214,40 @@
     return n;
   }
 
-  /* Format a pure-integer value with locale thousand separators. Returns the
-   * original string if the value isn't a clean integer (so we don't mangle
-   * text like "N/A" or already-formatted currency strings with units). */
-  function formatInteger(v) {
+  /* Group the integer part of a number with spaces and keep its decimals.
+   *
+   * Values arrive as ServiceNow displays them, so either `,` or `.` may be the
+   * decimal mark. Anything unclear is returned untouched — "1,500" could be
+   * fifteen hundred or one and a half — because showing a wrong amount is worse
+   * than showing an unformatted one. */
+  function formatNumber(v) {
     if (v == null) return '';
-    const s = String(v).trim();
-    if (!s) return s;
-    // Strip existing separators (spaces, NBSPs, commas, apostrophes, underscores).
-    const stripped = s.replace(/[\s\u00A0,'_]/g, '');
-    if (!/^-?\d+$/.test(stripped)) return s;
-    const sign = stripped.startsWith('-') ? '-' : '';
-    const digits = sign ? stripped.slice(1) : stripped;
-    return sign + digits.replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
+    const original = String(v).trim();
+    const compact = original.replace(/[\s\u00A0\u202F'_]/g, '');
+    const m = /^(-?)(\d[\d.,]*)$/.exec(compact);
+    if (!m) return original;
+    const [, sign, body] = m;
+
+    const marks = body.replace(/\d/g, '');
+    let integer = body;
+    let decimals = '';
+    if (marks) {
+      const last = marks[marks.length - 1];
+      const mixed = marks.includes(',') && marks.includes('.');
+      const at = body.lastIndexOf(last);
+      if (marks.length === 1 || mixed) {
+        const fraction = body.slice(at + 1);
+        if (!fraction || (marks.length === 1 && fraction.length === 3)) return original;
+        integer = body.slice(0, at);
+        decimals = last + fraction;
+      }
+      // What is left must be cleanly grouped, or this is not a plain number.
+      if (/[.,]/.test(integer)) {
+        if (!/^\d{1,3}(?:\.\d{3})+$/.test(integer) && !/^\d{1,3}(?:,\d{3})+$/.test(integer)) return original;
+        integer = integer.replace(/[.,]/g, '');
+      }
+    }
+    return sign + integer.replace(/\B(?=(\d{3})+(?!\d))/g, ' ') + decimals;
   }
 
   function effectiveColumnCount(requestedColumns, viewportWidth) {
@@ -3590,27 +4308,96 @@
     return result && result.found ? String(result.value || '') : '';
   }
 
+  /* The value on one line of plain text, as the cards show it. */
+  function displayText(meta, result) {
+    const value = renderedValue(result);
+    const badges = value ? badgeItemsFor(meta, result) : [];
+    // Pills may contain commas themselves.
+    if (badges.length) return badges.join('; ');
+    return meta.renderAs === 'number' ? formatNumber(value) : value;
+  }
+
+  /* The value as text to compare between visits. ServiceNow does not always
+   * list pills in the same order. */
+  function comparableText(meta, result) {
+    const badges = renderedValue(result) ? badgeItemsFor(meta, result) : [];
+    return badges.length ? badges.sort().join('; ') : displayText(meta, result);
+  }
+
+  /* "in 3 days", "overdue 2 days", … or null for anything but a deadline. */
+  function countdownBadge(meta, value) {
+    const { parseSnDate, daysUntil, countdownTone, countdownLabel } = self.SNCRM.dates;
+    const date = meta.countdown ? parseSnDate(value) : null;
+    if (!date) return null;
+    const days = daysUntil(date);
+    const text = countdownLabel(days);
+    return el('span', {
+      className: `sncrm-badge sncrm-badge-${countdownTone(days)}`,
+      text,
+      attrs: { title: `${meta.label}: ${text}` }
+    });
+  }
+
+  /* A field's name, as a button that leads to the field on the form. */
+  function buildJumpButton() {
+    return el('button', {
+      className: 'sncrm-jump',
+      attrs: { type: 'button', title: 'Go to this field on the form' }
+    });
+  }
+
+  /* `change`: { from, since }, or nothing when the field is as it was. Long
+   * text is not kept, so there `from` is not text. */
+  function describeChange({ from, since }) {
+    const when = `your last visit, ${new Date(since).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}`;
+    if (typeof from !== 'string') return { text: 'Changed', title: `Changed since ${when}` };
+    if (!from) return { text: 'Changed, was empty', title: `Empty at ${when}` };
+    return { text: `Changed from ${from}`, title: `“${from}” at ${when}` };
+  }
+
+  /* Shows, updates or removes the "Changed" mark, placed right after `anchor`. */
+  function markChange(block, anchor, change) {
+    let mark = block._sncrmChangedEl;
+    if (!change) {
+      if (mark) mark.remove();
+      block._sncrmChangedEl = null;
+      return;
+    }
+    if (!mark) {
+      mark = el('div', { className: 'sncrm-changed' });
+      block._sncrmChangedEl = mark;
+      anchor.after(mark);
+    }
+    const { text, title } = describeChange(change);
+    mark.textContent = text;
+    mark.title = title;
+  }
+
   function ensureCardNodes(card) {
     let label = card && card._sncrmLabelEl;
     let valueRow = card && card._sncrmValueEl;
     if (label instanceof Element && valueRow instanceof Element) {
       return { label, valueRow };
     }
-    label = el('div', { className: 'sncrm-card-label' });
+    const labelRow = el('div', { className: 'sncrm-card-label' });
+    label = buildJumpButton();
+    labelRow.append(label);
     valueRow = el('div', { className: 'sncrm-card-value' });
-    card.replaceChildren(label, valueRow);
+    card.replaceChildren(labelRow, valueRow);
     card._sncrmLabelEl = label;
     card._sncrmValueEl = valueRow;
     return { label, valueRow };
   }
 
-  function updateCard(card, meta, result) {
+  function updateCard(card, meta, result, change) {
     const value = renderedValue(result);
     const badgeItems = badgeItemsFor(meta, result);
     const { label, valueRow } = ensureCardNodes(card);
     label.textContent = meta.label;
+    card.dataset.sncrmField = meta.key;
     valueRow.className = 'sncrm-card-value' + (value ? '' : ' is-empty');
     valueRow.replaceChildren();
+    markChange(card, valueRow, change);
 
     if (!value) {
       valueRow.textContent = '—';
@@ -3625,18 +4412,8 @@
     } else if (meta.renderAs === 'date') {
       const text = el('span', { className: 'sncrm-date-text', text: value });
       valueRow.append(text);
-      const parsed = self.SNCRM.dates.parseSnDate(value);
-      if (parsed) {
-        const days = self.SNCRM.dates.daysUntil(parsed);
-        const tone = self.SNCRM.dates.countdownTone(days);
-        const labelText = self.SNCRM.dates.countdownLabel(days);
-        const badge = el('span', {
-          className: `sncrm-badge sncrm-badge-${tone}`,
-          text: labelText
-        });
-        badge.setAttribute('title', `${meta.label}: ${labelText}`);
-        valueRow.append(badge);
-      }
+      const badge = countdownBadge(meta, value);
+      if (badge) valueRow.append(badge);
     } else if (meta.renderAs === 'link') {
       const href = normalizeAbsoluteHttpUrl(value);
       const link = el('a', {
@@ -3653,7 +4430,7 @@
       }
       valueRow.append(link);
     } else if (meta.renderAs === 'number') {
-      valueRow.textContent = formatInteger(value);
+      valueRow.textContent = formatNumber(value);
       valueRow.classList.add('sncrm-num');
     } else {
       valueRow.textContent = value;
@@ -3662,14 +4439,8 @@
     return card;
   }
 
-  function buildCard(meta, result) {
-    const card = el('div', { className: 'sncrm-card' });
-    const label = el('div', { className: 'sncrm-card-label' });
-    const valueRow = el('div', { className: 'sncrm-card-value' });
-    card._sncrmLabelEl = label;
-    card._sncrmValueEl = valueRow;
-    card.append(label, valueRow);
-    return updateCard(card, meta, result);
+  function buildCard(meta, result, change) {
+    return updateCard(el('div', { className: 'sncrm-card' }), meta, result, change);
   }
 
   function gridSpanFor(meta, item, columns) {
@@ -3722,7 +4493,7 @@
     return document.getElementById(PANEL_ID);
   }
 
-  function buildShell({ collapsed, onToggle, onRefresh, onConfigure }) {
+  function buildShell({ collapsed, onToggle, onCopy, onRefresh, onConfigure, onPreset, onJump }) {
     const panel = el('section', {
       attrs: {
         id: PANEL_ID,
@@ -3744,6 +4515,13 @@
     });
     toggleBtn.addEventListener('click', () => onToggle(toggleBtn));
 
+    const copyBtn = el('button', {
+      className: 'sncrm-btn',
+      text: 'Copy',
+      attrs: { type: 'button', title: 'Copy the overview with a link to this record' }
+    });
+    copyBtn.addEventListener('click', onCopy);
+
     const refreshBtn = el('button', {
       className: 'sncrm-btn',
       text: 'Refresh',
@@ -3761,7 +4539,14 @@
     // Order: secondary actions first, primary toggle last so it anchors
     // visually on the right — the highest-traffic control sits closest to
     // the user's pointer.
-    header.append(refreshBtn, configBtn, toggleBtn);
+    const presets = el('select', {
+      className: 'sncrm-presets',
+      attrs: { 'aria-label': 'Layout', title: 'Layout', hidden: '' }
+    });
+    presets.addEventListener('change', () => onPreset(presets.value));
+    const facts = el('div', { className: 'sncrm-facts' });
+    const status = el('div', { className: 'sncrm-status', attrs: { role: 'status' } });
+    header.append(copyBtn, refreshBtn, configBtn, toggleBtn, presets, facts, status);
 
     // `body` owns layout/scroll/chrome. `content` holds the rendered fields.
     // Rendering wipes `content` only — the resize handle (appended to `body`
@@ -3769,9 +4554,86 @@
     // the handle would be lost on the first rerenderValues call.
     const body = el('div', { className: 'sncrm-body' });
     const content = el('div', { className: 'sncrm-body-content' });
+    content.addEventListener('click', (event) => {
+      const key = jumpTargetOf(event);
+      if (key) onJump(key);
+    });
     body.append(content);
     panel.append(header, body);
-    return { panel, body, content, toggleBtn };
+    return { panel, body, content, presets, facts, status, toggleBtn };
+  }
+
+  /* Which field a click asks to go to. The whole card counts, except its links
+   * and buttons, and except the end of a text selection. Long text is there to
+   * be read, so only its label counts. */
+  function jumpTargetOf(event) {
+    const card = event.target.closest('[data-sncrm-field]');
+    if (!card) return null;
+    const { sncrmField } = card.dataset;
+    if (event.target.closest('.sncrm-jump')) return sncrmField;
+    if (event.target.closest('a, button') || !card.classList.contains('sncrm-card')) return null;
+    const selection = window.getSelection();
+    return selection && !selection.isCollapsed && card.contains(selection.anchorNode) ? null : sncrmField;
+  }
+
+  function setCollapsed(shell, collapsed) {
+    const { panel, body, toggleBtn } = shell;
+    // Focus inside a part that disappears would fall back to the page.
+    if (collapsed && body.contains(document.activeElement)) toggleBtn.focus();
+    panel.classList.toggle('is-collapsed', collapsed);
+    toggleBtn.textContent = collapsed ? TOGGLE_SHOW : TOGGLE_HIDE;
+    toggleBtn.setAttribute('aria-expanded', String(!collapsed));
+  }
+
+  /* A short message beside the buttons, also read out by screen readers. */
+  function notify(shell, text) {
+    const { status } = shell;
+    clearTimeout(status._sncrmTimer);
+    status.textContent = text;
+    if (text) status._sncrmTimer = setTimeout(() => { status.textContent = ''; }, 4000);
+  }
+
+  /* The choice of layout. With a single layout there is nothing to choose. */
+  function renderPresets(shell, all, activeId) {
+    shell.presets.hidden = all.length < 2;
+    shell.presets.replaceChildren(...all.map(({ id, name }) => new Option(name, id)));
+    shell.presets.value = activeId;
+  }
+
+  /* Scroll to a field on the form, focus its control and mark it briefly. */
+  function revealField(field) {
+    const { deepQueryAll } = self.SNCRM.extractors;
+    const usable = (node) => !node.disabled && node.type !== 'hidden' && node.tabIndex >= 0;
+    const control = [field, ...deepQueryAll(field, 'input, textarea, select, [contenteditable="true"], [role="combobox"]')]
+      .find((node) => usable(node) && node.matches('input, textarea, select, [contenteditable="true"], [role="combobox"]')) ||
+      deepQueryAll(field, 'button, a[href], [tabindex]').find(usable);
+    // ServiceNow's wrappers often have no box of their own (display: contents).
+    const hasBox = (node) => node && node.getClientRects().length > 0;
+    const box = [field, control].find(hasBox) || field;
+    const calm = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    box.scrollIntoView({ block: 'center', behavior: calm ? 'auto' : 'smooth' });
+    if (control) control.focus({ preventScroll: true });
+    if (typeof box.animate !== 'function') return;
+    // An animation leaves no trace on ServiceNow's elements, and works inside
+    // shadow roots that our stylesheet does not reach.
+    const outline = (alpha) => ({ outline: `3px solid rgba(37, 99, 235, ${alpha})`, outlineOffset: '4px' });
+    box.animate([outline(0.9), outline(0.9), outline(0)], { duration: 1800, easing: 'ease-out' });
+  }
+
+  function renderKeyFacts(shell, keys, results) {
+    shell.facts.replaceChildren(...(keys || []).flatMap((key) => {
+      const meta = byKey[key];
+      const text = meta ? displayText(meta, results[key]) : '';
+      if (!text) return [];
+      const fact = el('span', { className: 'sncrm-fact' });
+      fact.append(
+        el('span', { className: 'sncrm-fact-label', text: meta.label }),
+        el('span', { className: 'sncrm-fact-value', text })
+      );
+      const badge = countdownBadge(meta, text);
+      if (badge) fact.append(badge);
+      return [fact];
+    }));
   }
 
   function renderSkeleton(content, count = 6) {
@@ -3841,6 +4703,8 @@
     let copyBtn = block && block._sncrmCopyBtn;
     if (!(head instanceof Element) || !(body instanceof Element)) {
       head = el('div', { className: 'sncrm-md-label' });
+      head._sncrmLabelTextEl = buildJumpButton();
+      head.append(head._sncrmLabelTextEl);
       body = el('div', { className: 'sncrm-md-body' });
       block.replaceChildren(head, body);
       block._sncrmHeadEl = head;
@@ -3856,16 +4720,11 @@
           title: 'Copy Description'
         }
       });
-      const label = el('span', { className: 'sncrm-md-label-text' });
-      head.classList.add('has-copy');
-      head.append(label, copyBtn);
-      head._sncrmLabelTextEl = label;
+      head.append(copyBtn);
       block._sncrmCopyBtn = copyBtn;
       bindDescriptionCopy(block, copyBtn);
     } else if (!withCopy && copyBtn instanceof Element) {
       copyBtn.remove();
-      head.classList.remove('has-copy');
-      head._sncrmLabelTextEl = null;
       block._sncrmCopyBtn = null;
     }
     return { head, body };
@@ -3875,9 +4734,9 @@
     const autoHeight = !!(opts && opts.autoHeight);
     const { head, body } = ensureMarkdownNodes(block, meta.key === 'description');
     block.className = `sncrm-md sncrm-md-${meta.key}` + (autoHeight ? ' is-auto-height' : '');
-    const labelEl = head._sncrmLabelTextEl;
-    if (labelEl instanceof Element) labelEl.textContent = meta.label;
-    else head.textContent = meta.label;
+    block.dataset.sncrmField = meta.key;
+    head._sncrmLabelTextEl.textContent = meta.label;
+    markChange(block, head._sncrmLabelTextEl, opts && opts.change);
     block._sncrmValue = value;
     body.className = 'sncrm-md-body' + (value ? '' : ' is-empty');
     if (value) {
@@ -3889,13 +4748,7 @@
   }
 
   function buildMarkdownBlock(meta, value, opts) {
-    const block = el('section');
-    const head = el('div', { className: 'sncrm-md-label' });
-    const content = el('div', { className: 'sncrm-md-body' });
-    block._sncrmHeadEl = head;
-    block._sncrmBodyEl = content;
-    block.append(head, content);
-    return updateMarkdownBlock(block, meta, value, opts);
+    return updateMarkdownBlock(el('section'), meta, value, opts);
   }
 
   function itemId(item, index) {
@@ -3903,18 +4756,22 @@
     return `empty:${item && item.id ? item.id : index}`;
   }
 
-  function fieldSnapshot(meta, result, span, autoHeight) {
+  function fieldSnapshot(meta, result, span, autoHeight, change) {
     return {
       span,
+      change: change ? JSON.stringify(change) : '',
       autoHeight: !!autoHeight,
       value: renderedValue(result),
-      badges: badgeItemsFor(meta, result)
+      badges: badgeItemsFor(meta, result),
+      // Countdown text goes stale at midnight even when the date is unchanged.
+      day: meta.countdown ? new Date().toDateString() : ''
     };
   }
 
   function sameFieldSnapshot(a, b) {
     if (!a || !b) return false;
-    if (a.span !== b.span || a.autoHeight !== b.autoHeight || a.value !== b.value) return false;
+    if (a.change !== b.change) return false;
+    if (a.span !== b.span || a.autoHeight !== b.autoHeight || a.value !== b.value || a.day !== b.day) return false;
     const aBadges = a.badges || [];
     const bBadges = b.badges || [];
     if (aBadges.length !== bBadges.length) return false;
@@ -3994,13 +4851,14 @@
       const result = results[item.key];
       const span = gridSpanFor(meta, item, columns);
       const prev = prevItems.get(id);
-      const snapshot = fieldSnapshot(meta, result, span, autoHeight);
+      const change = opts && opts.changes ? opts.changes[item.key] : null;
+      const snapshot = fieldSnapshot(meta, result, span, autoHeight, change);
       if (meta.renderAs === 'markdown') {
         const block = prev && prev.type === 'field' && prev.node.tagName === 'SECTION'
           ? prev.node
-          : buildMarkdownBlock(meta, snapshot.value, { autoHeight });
+          : buildMarkdownBlock(meta, snapshot.value, { autoHeight, change });
         if (!prev || prev.type !== 'field' || !sameFieldSnapshot(prev.snapshot, snapshot)) {
-          updateMarkdownBlock(block, meta, snapshot.value, { autoHeight });
+          updateMarkdownBlock(block, meta, snapshot.value, { autoHeight, change });
         }
         applyGridSpan(block, span);
         nextItems.set(id, { type: 'field', node: block, snapshot });
@@ -4008,9 +4866,9 @@
       } else {
         const card = prev && prev.type === 'field' && prev.node.tagName === 'DIV'
           ? prev.node
-          : buildCard(meta, result);
+          : buildCard(meta, result, change);
         if (!prev || prev.type !== 'field' || !sameFieldSnapshot(prev.snapshot, snapshot)) {
-          updateCard(card, meta, result);
+          updateCard(card, meta, result, change);
         }
         applyGridSpan(card, span);
         nextItems.set(id, { type: 'field', node: card, snapshot });
@@ -4204,12 +5062,25 @@
       if (onChange) onChange(next);
       e.preventDefault();
     });
-    return { setPercent: applyHeight };
+    return {
+      // Follow a height saved elsewhere without rebuilding the handle, which
+      // would drop keyboard focus mid-adjustment.
+      setPercent(pct) {
+        if (!dragging) currentPercent = applyHeight(pct);
+      },
+      detach() {
+        clearPendingHeight();
+        dragging = false;
+        document.removeEventListener('pointermove', onMove);
+        document.removeEventListener('pointerup', onUp);
+        handle.remove();
+      }
+    };
   }
 
   NS.ui = {
-    buildShell, renderSkeleton, renderEmpty, renderValues, mountInto, existing, remove, attachResize,
-    TOGGLE_SHOW, TOGGLE_HIDE, effectiveColumnCount
+    buildShell, setCollapsed, notify, renderSkeleton, renderEmpty, renderValues, renderKeyFacts,
+    renderPresets, revealField, displayText, comparableText, mountInto, existing, remove, attachResize, effectiveColumnCount
   };
 })(typeof self !== 'undefined' ? self : globalThis);
 
@@ -4220,98 +5091,57 @@
   const log = NS.log.make('nav');
   const { NAV_POLL_MS } = NS.constants;
   const NAV_POLL_WINDOW_MS = Math.max(NAV_POLL_MS * 4, 2000);
-  const HISTORY_PATCH_MARKER = Symbol('sncrm.navigation.historyPatch');
 
   /* Watch for URL changes in a SPA.
-   *  - Prefer the Navigation API when available.
-   *  - Patch pushState/replaceState, which the SN router uses.
-   *  - Listen for popstate/hashchange for back/forward and fragment hops.
-   *  - Poll only in a short fallback window after an explicit navigation
-   *    signal so we catch delayed URL commits without a permanent timer.
-   *
-   * Patching history on window is safe: we call the originals before firing
-   * the listener so we do not change navigation semantics for the page. */
+   *  - The Navigation API reports the page's own pushState/replaceState calls.
+   *    Wrapping those functions would not work: content scripts run in an
+   *    isolated world and never see the page call them.
+   *  - popstate/hashchange cover back/forward and fragment hops.
+   *  - After any signal, poll for a short while to catch a URL that is
+   *    committed late. There is no permanent timer. */
   function start(onChange) {
     let lastUrl = location.href;
     let pollInterval = null;
     let pollWindowTimer = null;
 
-    const emit = (source, nextUrl = location.href) => {
-      const now = String(nextUrl || location.href);
-      if (now !== lastUrl) {
-        const prev = lastUrl;
-        lastUrl = now;
-        log.debug(`url change via ${source}`, { prev, now });
-        try { onChange(now, prev); } catch (e) { log.error('onChange threw', e); }
-      }
+    const emit = (source) => {
+      const now = location.href;
+      if (now === lastUrl) return;
+      const prev = lastUrl;
+      lastUrl = now;
+      log.debug(`url change via ${source}`, { prev, now });
+      try { onChange(now, prev); } catch (e) { log.error('onChange threw', e); }
     };
     const stopPollWindow = () => {
-      if (pollInterval != null) {
-        clearInterval(pollInterval);
-        pollInterval = null;
-      }
-      if (pollWindowTimer != null) {
-        clearTimeout(pollWindowTimer);
-        pollWindowTimer = null;
-      }
+      clearInterval(pollInterval);
+      clearTimeout(pollWindowTimer);
+      pollInterval = null;
+      pollWindowTimer = null;
     };
     const armPollWindow = () => {
       if (pollInterval == null) {
         pollInterval = setInterval(() => emit('poll'), NAV_POLL_MS);
       }
-      if (pollWindowTimer != null) clearTimeout(pollWindowTimer);
+      clearTimeout(pollWindowTimer);
       pollWindowTimer = setTimeout(stopPollWindow, NAV_POLL_WINDOW_MS);
     };
-    const emitAndArmPoll = (source, nextUrl) => {
-      emit(source, nextUrl);
-      armPollWindow();
-    };
-
-    const origPush = history.pushState;
-    const origReplace = history.replaceState;
-    const patchedPush = function patchedPush() {
-      const r = origPush.apply(this, arguments);
-      emitAndArmPoll('pushState');
-      return r;
-    };
-    patchedPush[HISTORY_PATCH_MARKER] = true;
-    history.pushState = patchedPush;
-    const patchedReplace = function patchedReplace() {
-      const r = origReplace.apply(this, arguments);
-      emitAndArmPoll('replaceState');
-      return r;
-    };
-    patchedReplace[HISTORY_PATCH_MARKER] = true;
-    history.replaceState = patchedReplace;
 
     const onNavigate = () => {
       armPollWindow();
+      // The event fires before the URL is committed.
       setTimeout(() => emit('navigate'), 0);
     };
-    const onPop = () => emitAndArmPoll('popstate');
-    const onHashChange = () => emitAndArmPoll('hashchange');
+    const onPop = () => { emit('popstate'); armPollWindow(); };
+    const onHashChange = () => { emit('hashchange'); armPollWindow(); };
     window.addEventListener('popstate', onPop);
     window.addEventListener('hashchange', onHashChange);
-    if (window.navigation && typeof window.navigation.addEventListener === 'function') {
-      window.navigation.addEventListener('navigate', onNavigate);
-    }
+    if (window.navigation) window.navigation.addEventListener('navigate', onNavigate);
 
     return function stop() {
       stopPollWindow();
       window.removeEventListener('popstate', onPop);
       window.removeEventListener('hashchange', onHashChange);
-      if (window.navigation && typeof window.navigation.removeEventListener === 'function') {
-        window.navigation.removeEventListener('navigate', onNavigate);
-      }
-      // Only restore if our wrapper is still the active one. A newer content
-      // script instance (or another extension) may have patched history after
-      // we started, and stop() must not clobber that newer wrapper.
-      if (history.pushState === patchedPush && history.pushState[HISTORY_PATCH_MARKER]) {
-        history.pushState = origPush;
-      }
-      if (history.replaceState === patchedReplace && history.replaceState[HISTORY_PATCH_MARKER]) {
-        history.replaceState = origReplace;
-      }
+      if (window.navigation) window.navigation.removeEventListener('navigate', onNavigate);
     };
   }
 
@@ -4335,8 +5165,12 @@
     CONFIGURED_HYDRATION_BACKOFF_MS || Math.max(HYDRATION_POLL_MS * 10, 5000);
   const REVALIDATE_BASE_MS = 3000;
   const REVALIDATE_MAX_MS = 30000;
+  // Longest a stream of page changes may hold back a refresh.
+  const REFRESH_MAX_WAIT_MS = 2000;
   const COMPLETION_POLL_MAX_MS = Math.max(HYDRATION_POLL_MS, 5000);
-  const { isSupportedUrl, extractRecordId } = NS.url;
+  const { isSupportedUrl, extractRecordId, recordLink } = NS.url;
+  const { whenIdleAfter } = NS.schedule;
+  const { fieldLayout, presets, visitHistory } = NS;
   const storage = NS.storage;
   const discoveryStore = NS.discoveryStore || {
     async get() { return []; },
@@ -4353,6 +5187,7 @@
   };
   const {
     extractAll,
+    locateField,
     discoverFields = () => ({ discoveries: [], resolvedServiceNowNames: [] }),
     isHydrated,
     resolveActiveRecordScope,
@@ -4374,6 +5209,12 @@
   const APP_ROOT_SELECTOR = '[app-id][macroponent-namespace]';
   const SECTION_HEADER_SELECTOR = 'span.sn-section-header.collapsable';
   const SECTION_EXPANSION_SETTLE_MS = 50;
+  // How long a field in a closed section gets to appear after opening it.
+  const JUMP_RETRY_MS = 100;
+  const JUMP_MAX_TRIES = 15;
+  // DOM events reach every content script instance on the page, including one
+  // orphaned when the extension was reloaded or updated.
+  const TAKEOVER_EVENT = 'sncrm:takeover';
 
   /* State machine:
    *   IDLE → WAITING (no panel, looking for hydration)
@@ -4404,11 +5245,8 @@
   let rerenderAttributeObserverRoot = null;
   let bodyObserver = null;
   let hydrationDeadline = 0;
-  let hydrationCheckHandle = null;
-  let hydrationCheckMode = '';
-  let hydrationCheckDelay = Number.POSITIVE_INFINITY;
-  let refreshDebounceTimer = null;
-  let refreshDebounceMode = '';
+  let hydrationCheck = null;        // { task, dueAt }
+  let pendingRefresh = null;        // { cancel, firstRequestedAt, immediate, resetSectionExpansion }
   let unsubscribeStorage = null;
   let unsubscribeDiscovery = null;
   let stopNavigation = null;
@@ -4421,8 +5259,7 @@
   let descriptionOnlyActive = false;
   let descriptionOnlyObserver = null;
   let descriptionOnlyObserverRoot = null;
-  let descriptionOnlyRetryTimer = null;
-  let descriptionOnlyRetryMode = '';
+  let descriptionOnlyRetry = null;
   let extractorCacheDirty = true;
   let sectionsExpandedForRecord = null;
   let sectionsExpandedScope = null;
@@ -4431,24 +5268,22 @@
   let sectionExpansionTimer = null;
   let waitingSectionExpansionRecord = null;
   let discoveryFields = [];
-  let discoveryScanHandle = null;
-  let discoveryScanMode = '';
+  let discoveryScan = null;
   let pendingDiscoveryScanKey = '';
   let lastDiscoveryScanKey = '';
   let nextScopeDiscoveryId = 0;
   const scopeDiscoveryIds = new WeakMap();
+
+  const visits = visitHistory.createTracker({
+    onReady: () => { if (state === S.MOUNTED) rerenderValues(); }
+  });
 
   function isOverviewPanelEnabled(s) {
     return Boolean(s && s.enabled === true);
   }
 
   function isDescriptionFeatureEnabled(s) {
-    if (!s) return false;
-    if (s.enhanceOriginalDescription === true) return true;
-    if (s.largeOriginalDescription === true) return true;
-    const h = s.originalDescriptionHeight;
-    if (typeof h === 'number' && Number.isFinite(h) && h >= 120) return true;
-    return false;
+    return Boolean(s && (s.enhanceOriginalDescription === true || s.largeOriginalDescription === true));
   }
 
   function setState(next) {
@@ -4471,10 +5306,7 @@
   }
 
   function scopeProbeKeys() {
-    const selected = settings && Array.isArray(settings.selectedFields)
-      ? settings.selectedFields
-      : [];
-    return Array.from(new Set([...selected, ...ACTIVE_SCOPE_PROBE_KEYS]));
+    return Array.from(new Set([...fieldLayout.wantedKeys(settings), ...ACTIVE_SCOPE_PROBE_KEYS]));
   }
 
   function effectiveColumns() {
@@ -4484,28 +5316,14 @@
   }
 
   function selectedDetectedFieldKeys() {
-    const selected = settings && Array.isArray(settings.selectedFields)
-      ? settings.selectedFields
-      : [];
-    return selected.filter((key) => fieldRegistry.isDetectedKey(key));
-  }
-
-  function withSelectedDetectedFallbacks(fields) {
-    const out = Array.isArray(fields) ? fields.slice() : [];
-    const existing = new Set(out.map((field) => field && field.key).filter(Boolean));
-    for (const key of selectedDetectedFieldKeys()) {
-      if (existing.has(key)) continue;
-      out.push(fieldRegistry.createDetectedField({
-        key,
-        serviceNowName: fieldRegistry.serviceNowNameFromDetectedKey(key)
-      }));
-    }
-    return out;
+    return fieldLayout.wantedKeys(settings).filter((key) => fieldRegistry.isDetectedKey(key));
   }
 
   function applyDiscoveredFields(fields) {
     discoveryFields = Array.isArray(fields) ? fields.slice() : [];
-    fieldRegistry.refreshDiscoveredFields(withSelectedDetectedFallbacks(discoveryFields));
+    fieldRegistry.refreshDiscoveredFields(
+      fieldLayout.withWantedDetected(discoveryFields, settings, fieldRegistry)
+    );
   }
 
   function selectedDetectedFieldSignature() {
@@ -4516,42 +5334,6 @@
       })
       .sort()
       .join('||');
-  }
-
-  function normalizeMigratedLayoutItems(items) {
-    const next = [];
-    const seen = new Set();
-    for (const item of items || []) {
-      if (!item || item.type !== 'field') {
-        if (item) next.push(item);
-        continue;
-      }
-      const canonicalKey = fieldRegistry.canonicalKey(item.key);
-      if (!canonicalKey || seen.has(canonicalKey)) continue;
-      seen.add(canonicalKey);
-      next.push(canonicalKey === item.key ? item : { ...item, key: canonicalKey });
-    }
-    return next;
-  }
-
-  function detectedFieldMigrationPatch(sourceSettings) {
-    if (!sourceSettings || !Array.isArray(sourceSettings.fieldLayout)) return null;
-    const nextFieldLayout = normalizeMigratedLayoutItems(sourceSettings.fieldLayout);
-    const nextSelectedFields = nextFieldLayout
-      .filter((item) => item && item.type === 'field' && typeof item.key === 'string')
-      .map((item) => item.key);
-    const prevSelectedFields = Array.isArray(sourceSettings.selectedFields)
-      ? sourceSettings.selectedFields
-      : [];
-    const prevLayoutJson = JSON.stringify(sourceSettings.fieldLayout);
-    const nextLayoutJson = JSON.stringify(nextFieldLayout);
-    const prevSelectedJson = JSON.stringify(prevSelectedFields);
-    const nextSelectedJson = JSON.stringify(nextSelectedFields);
-    if (prevLayoutJson === nextLayoutJson && prevSelectedJson === nextSelectedJson) return null;
-    return {
-      fieldLayout: nextFieldLayout,
-      selectedFields: nextSelectedFields
-    };
   }
 
   function scopeDiscoveryId(scope) {
@@ -4566,14 +5348,8 @@
   }
 
   function cancelScheduledDiscoveryScan() {
-    if (discoveryScanHandle == null) return;
-    if (discoveryScanMode === 'idle' && typeof root.cancelIdleCallback === 'function') {
-      root.cancelIdleCallback(discoveryScanHandle);
-    } else {
-      clearTimeout(discoveryScanHandle);
-    }
-    discoveryScanHandle = null;
-    discoveryScanMode = '';
+    if (discoveryScan) discoveryScan.cancel();
+    discoveryScan = null;
     pendingDiscoveryScanKey = '';
   }
 
@@ -4608,25 +5384,13 @@
   }
 
   function clearScheduledRefresh() {
-    if (refreshDebounceTimer == null) return;
-    if (refreshDebounceMode === 'idle' && typeof root.cancelIdleCallback === 'function') {
-      root.cancelIdleCallback(refreshDebounceTimer);
-    } else {
-      clearTimeout(refreshDebounceTimer);
-    }
-    refreshDebounceTimer = null;
-    refreshDebounceMode = '';
+    if (pendingRefresh) pendingRefresh.cancel();
+    pendingRefresh = null;
   }
 
   function clearDescriptionOnlyRetry() {
-    if (descriptionOnlyRetryTimer == null) return;
-    if (descriptionOnlyRetryMode === 'idle' && typeof root.cancelIdleCallback === 'function') {
-      root.cancelIdleCallback(descriptionOnlyRetryTimer);
-    } else {
-      clearTimeout(descriptionOnlyRetryTimer);
-    }
-    descriptionOnlyRetryTimer = null;
-    descriptionOnlyRetryMode = '';
+    if (descriptionOnlyRetry) descriptionOnlyRetry.cancel();
+    descriptionOnlyRetry = null;
   }
 
   function markExtractorCacheDirty() {
@@ -4641,20 +5405,11 @@
   }
 
   function scheduleDescriptionOnlyPass(delay = MOUNT_DEBOUNCE_MS) {
-    if (!descriptionOnlyActive || descriptionOnlyRetryTimer != null) return;
-    const nextDelay = Math.max(0, delay);
-    const run = () => {
-      descriptionOnlyRetryTimer = null;
-      descriptionOnlyRetryMode = '';
+    if (!descriptionOnlyActive || descriptionOnlyRetry) return;
+    descriptionOnlyRetry = whenIdleAfter(() => {
+      descriptionOnlyRetry = null;
       runDescriptionOnlyPass();
-    };
-    if (typeof root.requestIdleCallback === 'function') {
-      descriptionOnlyRetryMode = 'idle';
-      descriptionOnlyRetryTimer = root.requestIdleCallback(run, { timeout: nextDelay });
-      return;
-    }
-    descriptionOnlyRetryMode = 'timeout';
-    descriptionOnlyRetryTimer = setTimeout(run, nextDelay);
+    }, delay);
   }
 
   function isRecordOutsidePanel(record, panel) {
@@ -4777,15 +5532,18 @@
     rerenderObserverRoot = null;
     rerenderAttributeObserverRoot = null;
     clearScheduledRefresh();
-    if (completionTimer) { clearTimeout(completionTimer); completionTimer = null; }
-    if (heightSaveTimer) { clearTimeout(heightSaveTimer); heightSaveTimer = null; }
+    resetCompletionPoll();
+    flushHeightSave();
     stopRevalidateTimer();
+    clearTimeout(jumpTimer);
+    clearTimeout(settleTimer);
+    visits.close();
     ui.remove();
+    lastResults = null;
     lastResultsKey = '';
     lastResponsiveColumns = null;
-    completionDeadline = 0;
-    completionPollDelay = HYDRATION_POLL_MS;
     cachedShell = null;
+    resizeControl = null;
     setState(S.IDLE);
   }
 
@@ -4807,14 +5565,51 @@
     lastScopeLogKey = '';
   }
 
+  /* Stop for good: the page is unloading, or a newer instance of the extension
+   * has taken over and this one can no longer reach the browser's APIs. */
+  function shutdown() {
+    // Once the extension is gone, touching `chrome.*` throws. That must not
+    // keep the cleanup of the page itself from running.
+    for (const release of [
+      unsubscribeStorage,
+      unsubscribeDiscovery,
+      () => chrome.runtime.onMessage.removeListener(onRuntimeMessage)
+    ]) {
+      try { if (release) release(); } catch { /* already disconnected */ }
+    }
+    unsubscribeStorage = null;
+    unsubscribeDiscovery = null;
+    if (stopNavigation) { stopNavigation(); stopNavigation = null; }
+    if (visibilityHandler) {
+      document.removeEventListener('visibilitychange', visibilityHandler);
+      window.removeEventListener('focus', visibilityHandler);
+      visibilityHandler = null;
+    }
+    if (resizeHandler) {
+      window.removeEventListener('resize', resizeHandler);
+      resizeHandler = null;
+    }
+    window.removeEventListener('pagehide', onPageHide);
+    document.removeEventListener(TAKEOVER_EVENT, shutdown);
+    cancelScheduledDiscoveryScan();
+    tearDown('shutdown');
+    settings = null;
+  }
+
+  function onPageHide(event) {
+    // A page kept for back/forward navigation is frozen and may come back.
+    if (!event.persisted) shutdown();
+  }
+
   async function init() {
+    document.dispatchEvent(new CustomEvent(TAKEOVER_EVENT));
     const [initialSettings, initialDiscoveries] = await Promise.all([
       storage.get(),
       discoveryStore.get()
     ]);
     settings = initialSettings;
     applyDiscoveredFields(initialDiscoveries);
-    const migrationPatch = detectedFieldMigrationPatch(settings);
+    const migrationPatch = fieldLayout.migrationPatch(settings, fieldRegistry);
     if (migrationPatch) {
       settings = await storage.set(migrationPatch);
       applyDiscoveredFields(discoveryFields);
@@ -4829,6 +5624,13 @@
       log.debug('settings changed', settings);
       if (prevDebug !== settings.debug) log.info('debug toggled', settings.debug);
       evaluate();
+      if (cachedShell && state !== S.IDLE) {
+        applyPanelChrome();
+        refreshPresets();
+        followVisit();
+      }
+      // Newly selected fields may still be loading, so allow a fresh window.
+      resetCompletionPoll();
       if (state === S.MOUNTED) rerenderValues();
       else if (descriptionOnlyActive) runDescriptionOnlyPass();
     });
@@ -4841,22 +5643,10 @@
       if (state === S.MOUNTED) rerenderValues();
     });
 
-    window.addEventListener('beforeunload', () => {
-      if (unsubscribeStorage) unsubscribeStorage();
-      if (unsubscribeDiscovery) unsubscribeDiscovery();
-      if (stopNavigation) { stopNavigation(); stopNavigation = null; }
-      if (visibilityHandler) {
-        document.removeEventListener('visibilitychange', visibilityHandler);
-        window.removeEventListener('focus', visibilityHandler);
-        visibilityHandler = null;
-      }
-      if (resizeHandler) {
-        window.removeEventListener('resize', resizeHandler);
-        resizeHandler = null;
-      }
-      cancelScheduledDiscoveryScan();
-      tearDown('unload');
-    }, { once: true });
+    // Not `beforeunload`: ServiceNow can ask "leave without saving?", and the
+    // panel must survive when the user chooses to stay.
+    window.addEventListener('pagehide', onPageHide);
+    document.addEventListener(TAKEOVER_EVENT, shutdown, { once: true });
     chrome.runtime.onMessage.addListener(onRuntimeMessage);
 
     stopNavigation = NS.navigation.start((nowUrl) => {
@@ -4870,6 +5660,7 @@
     visibilityHandler = () => {
       if (!isDocumentVisible()) {
         stopRevalidateTimer();
+        visits.pause();
         return;
       }
       restartRevalidateTimer();
@@ -4903,13 +5694,23 @@
       return true;
     }
     if (msg.type === MSG.REFRESH) {
-      markExtractorCacheDirty();
-      resetDiscoveryTracking();
-      scheduleRefresh(true, { resetSectionExpansion: true });
+      refreshNow();
       sendResponse({ ok: true });
       return true;
     }
+    if (msg.type === MSG.TOGGLE_PANEL) {
+      togglePanel();
+      sendResponse({ ok: Boolean(cachedShell) });
+      return true;
+    }
     return undefined;
+  }
+
+  function refreshNow() {
+    markExtractorCacheDirty();
+    resetDiscoveryTracking();
+    resetCompletionPoll();
+    scheduleRefresh(true, { resetSectionExpansion: true });
   }
 
   function evaluate() {
@@ -5116,6 +5917,7 @@
           if (!isExpandedSectionMutation(record)) continue;
           markExtractorCacheDirty();
           resetDiscoveryTracking();
+          resetCompletionPoll();
           scheduleRefresh(true, { idle: true, resetRevalidate: true });
           return;
         }
@@ -5136,13 +5938,7 @@
         const panel = ui.existing();
         if (!panel) {
           log.debug('panel removed from body, remounting');
-          if (!cachedShell) cachedShell = buildPanel();
-          if (currentRecordId) cachedShell.panel.setAttribute('data-record-id', currentRecordId);
-          ui.mountInto(cachedShell.panel);
-          applyHeightMode(cachedShell.panel);
-          if (!settings.panelFullHeight) {
-            ui.attachResize(cachedShell, settings.panelHeightPercent, persistHeight);
-          }
+          ensurePanelMounted();
           lastResultsKey = '';
           restartRevalidateTimer();
           rerenderValues();
@@ -5186,6 +5982,7 @@
     // instant feedback. If the preferred container shows up later, we
     // re-mount.
     mountSkeleton();
+    followVisit();
 
     hydrationDeadline = Date.now() + HYDRATION_TIMEOUT_MS;
     ensureWaitingObservers(activeScope);
@@ -5193,51 +5990,27 @@
   }
 
   function cancelScheduledHydrationCheck() {
-    if (hydrationCheckHandle == null) return;
-    if (hydrationCheckMode === 'idle' && typeof root.cancelIdleCallback === 'function') {
-      root.cancelIdleCallback(hydrationCheckHandle);
-    } else {
-      clearTimeout(hydrationCheckHandle);
-    }
-    hydrationCheckHandle = null;
-    hydrationCheckMode = '';
-    hydrationCheckDelay = Number.POSITIVE_INFINITY;
+    if (hydrationCheck) hydrationCheck.task.cancel();
+    hydrationCheck = null;
   }
 
   function scheduleHydrationCheck(delay = MOUNT_DEBOUNCE_MS) {
     if (state !== S.WAITING && state !== S.DEGRADED) return;
-    const nextDelay = Math.max(0, delay);
-    if (hydrationCheckHandle != null) {
-      if (nextDelay >= hydrationCheckDelay) return;
-      cancelScheduledHydrationCheck();
-    }
-
-    const run = () => {
-      hydrationCheckHandle = null;
-      hydrationCheckMode = '';
-      hydrationCheckDelay = Number.POSITIVE_INFINITY;
-      checkHydration();
+    const dueAt = Date.now() + Math.max(0, delay);
+    // Keep whichever check comes first.
+    if (hydrationCheck && dueAt >= hydrationCheck.dueAt) return;
+    cancelScheduledHydrationCheck();
+    hydrationCheck = {
+      dueAt,
+      task: whenIdleAfter(() => {
+        hydrationCheck = null;
+        checkHydration();
+      }, delay)
     };
-
-    hydrationCheckDelay = nextDelay;
-    if (typeof root.requestIdleCallback === 'function') {
-      hydrationCheckMode = 'idle';
-      hydrationCheckHandle = root.requestIdleCallback(run, { timeout: nextDelay });
-      return;
-    }
-
-    hydrationCheckMode = 'timeout';
-    hydrationCheckHandle = setTimeout(run, nextDelay);
   }
 
   function renderFailedState() {
-    if (!cachedShell) cachedShell = buildPanel();
-    if (currentRecordId) cachedShell.panel.setAttribute('data-record-id', currentRecordId);
-    if (!ui.existing()) ui.mountInto(cachedShell.panel);
-    applyHeightMode(cachedShell.panel);
-    if (!settings.panelFullHeight) {
-      ui.attachResize(cachedShell, settings.panelHeightPercent, persistHeight);
-    }
+    ensurePanelMounted();
     ui.renderEmpty(
       cachedShell.content,
       'Opportunity overview unavailable on this page.',
@@ -5312,22 +6085,125 @@
   function buildPanel() {
     const shell = ui.buildShell({
       collapsed: settings.defaultCollapsed || window.innerWidth < 720,
-      onToggle: (btn) => {
-        const panel = ui.existing();
-        if (!panel) return;
-        const collapsed = panel.classList.toggle('is-collapsed');
-        btn.textContent = collapsed ? ui.TOGGLE_SHOW : ui.TOGGLE_HIDE;
-        btn.setAttribute('aria-expanded', String(!collapsed));
-      },
-      onRefresh: () => {
-        resetDiscoveryTracking();
-        scheduleRefresh(true, { resetSectionExpansion: true });
-      },
+      onToggle: togglePanel,
+      onCopy: copyOverview,
+      onJump: jumpToField,
+      onRefresh: refreshNow,
+      onPreset: switchPreset,
       onConfigure: () => {
         NS.messages.send({ type: MSG.OPEN_OPTIONS });
       }
     });
     return shell;
+  }
+
+  function togglePanel() {
+    if (!cachedShell) return;
+    ui.setCollapsed(cachedShell, !cachedShell.panel.classList.contains('is-collapsed'));
+  }
+
+  async function refreshPresets() {
+    const { all, active } = await presets.list();
+    if (cachedShell) ui.renderPresets(cachedShell, all, active.id);
+  }
+
+  async function switchPreset(id) {
+    const shell = cachedShell;
+    const ok = await presets.switchTo(id).catch(() => false);
+    if (ok) return; // the changed settings redraw the panel
+    ui.notify(shell, 'Couldn’t switch layout');
+    refreshPresets();
+  }
+
+  function followVisit() {
+    if (settings.trackChanges === true && currentRecordId) visits.open(`${location.host}/${currentRecordId}`);
+    else visits.close();
+  }
+
+  /* What changed since the last visit, for the fields on the form now. */
+  function changesSinceLastVisit(scope, keys, results) {
+    clearTimeout(settleTimer);
+    if (settings.trackChanges !== true) return {};
+    const values = {};
+    for (const key of keys) {
+      const meta = fieldRegistry.byKey[key];
+      if (!meta) continue;
+      const text = ui.comparableText(meta, results[key]);
+      if (!text) {
+        // Blank only counts when the field is there to be blank. It may also be
+        // in a closed section, or not on this form.
+        const target = locateField(scope, key);
+        if (!target || !target.visible) continue;
+      }
+      values[key] = visitHistory.keep(text, meta.renderAs === 'markdown');
+    }
+    const { opportunity_name: name } = extractAll(scope, ['opportunity_name']);
+    const { changes, checkAgainIn } = visits.observe(values, name.value || '');
+    if (checkAgainIn) {
+      settleTimer = setTimeout(() => {
+        markExtractorCacheDirty();
+        rerenderValues();
+      }, checkAgainIn);
+    }
+    return changes;
+  }
+
+  async function copyOverview() {
+    // Read the form again, so the copy holds what is on it right now.
+    markExtractorCacheDirty();
+    rerenderValues();
+    const shell = cachedShell;
+    if (!shell || !lastResults) return;
+    const overview = NS.overviewExport.build({
+      link: recordLink(location.href),
+      fields: settings.selectedFields.flatMap((key) => {
+        const meta = fieldRegistry.byKey[key];
+        const text = meta ? ui.displayText(meta, lastResults[key]) : '';
+        if (!text) return [];
+        return [{
+          label: meta.label,
+          text,
+          long: meta.renderAs === 'markdown',
+          href: meta.renderAs === 'link' && /^https?:/i.test(text) ? text : ''
+        }];
+      })
+    });
+    const ok = await NS.clipboard.copyOverview(overview, settings.descriptionCopyFormat).catch(() => false);
+    ui.notify(shell, ok ? 'Overview copied' : 'Couldn’t copy the overview');
+  }
+
+  /* Go to a field on the form: open its section if needed, get the panel out of
+   * the way, scroll there and focus it. The panel only closes once the field
+   * has been found. */
+  function jumpToField(key, tries = 0) {
+    const token = currentRecordId;
+    const shell = cachedShell;
+    if (!shell || !activeScope || isRenderTokenStale(token)) return;
+    markExtractorCacheDirty();
+    refreshExtractorCachesIfNeeded();
+    const target = locateField(activeScope, key);
+    if (target && target.visible) {
+      ui.setCollapsed(shell, true);
+      ui.revealField(target.el);
+      return;
+    }
+    if (tries === 0) openSectionOf(target);
+    if (tries >= JUMP_MAX_TRIES) {
+      ui.notify(shell, `“${fieldRegistry.byKey[key].label}” isn’t on this form`);
+      return;
+    }
+    clearTimeout(jumpTimer);
+    jumpTimer = setTimeout(() => {
+      if (token === currentRecordId) jumpToField(key, tries + 1);
+    }, JUMP_RETRY_MS);
+  }
+
+  /* A closed section either hides its fields or leaves them out of the page.
+   * In the second case there is no telling which section it is. */
+  function openSectionOf(target) {
+    const header = target && target.header;
+    if (!header) NS.sectionExpander.expandAll(activeScope);
+    else if (header.getAttribute('aria-expanded') === 'false') header.click();
   }
 
   /* Persist height changes from the drag handle. The in-memory settings
@@ -5339,17 +6215,34 @@
     if (!settings) return;
     settings.panelHeightPercent = pct;
     if (heightSaveTimer) clearTimeout(heightSaveTimer);
-    heightSaveTimer = setTimeout(() => {
-      heightSaveTimer = null;
-      storage.set({ panelHeightPercent: pct }).catch(() => { /* best-effort */ });
-    }, 300);
+    heightSaveTimer = setTimeout(flushHeightSave, 300);
+  }
+
+  function flushHeightSave() {
+    if (!heightSaveTimer) return;
+    clearTimeout(heightSaveTimer);
+    heightSaveTimer = null;
+    if (!settings) return;
+    storage.set({ panelHeightPercent: settings.panelHeightPercent }).catch(() => { /* best-effort */ });
   }
 
   let cachedShell = null;
+  let resizeControl = null;     // present while the panel has a drag handle
+  let jumpTimer = null;
+  let settleTimer = null;       // looks again once values had time to settle
+  let lastResults = null;       // latest extraction, for copying
   let lastResultsKey = '';      // fingerprint of the last rendered payload, used to skip no-op re-renders
   let completionTimer = null;   // polling fallback until all fields populated
   let completionDeadline = 0;
   let completionPollDelay = HYDRATION_POLL_MS;
+  let completionPollSpent = false;  // one catch-up window per record
+
+  function resetCompletionPoll() {
+    if (completionTimer) { clearTimeout(completionTimer); completionTimer = null; }
+    completionDeadline = 0;
+    completionPollDelay = HYDRATION_POLL_MS;
+    completionPollSpent = false;
+  }
 
   function applyHeightMode(panel) {
     if (!panel || !cachedShell) return;
@@ -5363,6 +6256,39 @@
       panel.classList.remove('is-full-height');
       if (body) body.style.maxHeight = `calc(${settings.panelHeightPercent}vh - 54px)`;
     }
+  }
+
+  /* Make the panel match the height settings. Safe to call at any time: the
+   * drag handle is only added or removed when the mode changes. */
+  function applyPanelChrome() {
+    if (!cachedShell) return;
+    applyHeightMode(cachedShell.panel);
+    if (settings.panelFullHeight) {
+      if (resizeControl) resizeControl.detach();
+      resizeControl = null;
+    } else if (resizeControl) {
+      resizeControl.setPercent(settings.panelHeightPercent);
+    } else {
+      resizeControl = ui.attachResize(cachedShell, settings.panelHeightPercent, persistHeight) || null;
+    }
+  }
+
+  /* Put this instance's panel on the page, replacing any other element that
+   * holds its id, such as a dead panel from before the extension was updated. */
+  function ensurePanelMounted() {
+    if (!cachedShell) {
+      cachedShell = buildPanel();
+      resizeControl = null;
+      refreshPresets();
+    }
+    const { panel } = cachedShell;
+    if (currentRecordId) panel.setAttribute('data-record-id', currentRecordId);
+    const mounted = ui.existing();
+    if (mounted !== panel) {
+      if (mounted) mounted.remove();
+      ui.mountInto(panel);
+    }
+    applyPanelChrome();
   }
 
   function stopRevalidateTimer() {
@@ -5407,19 +6333,13 @@
   }
 
   function mountSkeleton() {
-    if (!cachedShell) cachedShell = buildPanel();
-    if (currentRecordId) cachedShell.panel.setAttribute('data-record-id', currentRecordId);
-    if (!ui.existing()) ui.mountInto(cachedShell.panel);
-    applyHeightMode(cachedShell.panel);
-    if (!settings.panelFullHeight) {
-      ui.attachResize(cachedShell, settings.panelHeightPercent, persistHeight);
-    }
+    ensurePanelMounted();
     ui.renderSkeleton(cachedShell.content, settings.selectedFields.length || 6);
   }
 
   function finalizeMount({ token, scope }) {
     clearWaitingLoop();
-    if (!ui.existing()) mountSkeleton();
+    if (!cachedShell || !cachedShell.panel.isConnected) mountSkeleton();
     const result = rerenderValues({ token, scope });
     if (result && result.stale) return;
     if (result && result.waiting) {
@@ -5443,8 +6363,7 @@
     pendingDiscoveryScanKey = key;
 
     const run = async () => {
-      discoveryScanHandle = null;
-      discoveryScanMode = '';
+      discoveryScan = null;
       pendingDiscoveryScanKey = '';
       if (isRenderTokenStale(token) || !scope.isConnected) return;
       try {
@@ -5458,17 +6377,7 @@
         log.debug('field discovery scan failed', error && error.message);
       }
     };
-
-    if (typeof root.requestIdleCallback === 'function') {
-      discoveryScanMode = 'idle';
-      discoveryScanHandle = root.requestIdleCallback(() => { run(); }, {
-        timeout: MOUNT_DEBOUNCE_MS
-      });
-      return;
-    }
-
-    discoveryScanMode = 'timeout';
-    discoveryScanHandle = setTimeout(() => { run(); }, MOUNT_DEBOUNCE_MS);
+    discoveryScan = whenIdleAfter(run, MOUNT_DEBOUNCE_MS);
   }
 
   function appendFingerprint(hash, value) {
@@ -5517,6 +6426,7 @@
       requestedColumns || 0,
       responsiveColumns || 0,
       autoHeight ? 1 : 0,
+      new Date().toDateString(), // countdowns change at midnight
       layoutFingerprint(layout),
       hash
     ].join('|');
@@ -5578,7 +6488,8 @@
       return { stale: true };
     }
 
-    const results = extractAll(scope, settings.selectedFields);
+    const wantedKeys = fieldLayout.wantedKeys(settings);
+    const results = extractAll(scope, wantedKeys);
     if (isRenderTokenStale(token)) {
       log.debug('discarded extracted values for stale record', {
         token,
@@ -5593,9 +6504,11 @@
      * per-scope key guard inside scheduleDiscoveryScan keeps this cheap. */
     scheduleDiscoveryScan(token, scope);
 
+    lastResults = results;
+    const changes = changesSinceLastVisit(scope, wantedKeys, results);
     const responsiveColumns = effectiveColumns();
-    const key = token + '|' + resultsFingerprint(
-      settings.selectedFields,
+    const key = token + '|' + (settings.collapsedFields || []).join() + '|' + JSON.stringify(changes) + '|' + resultsFingerprint(
+      wantedKeys,
       results,
       settings.fieldLayout || [],
       settings.columns,
@@ -5613,8 +6526,10 @@
     ui.renderValues(cachedShell.content, settings.selectedFields, results, {
       columns: settings.columns,
       descriptionAutoHeight: settings.descriptionAutoHeight,
-      layout: settings.fieldLayout
+      layout: settings.fieldLayout,
+      changes
     });
+    ui.renderKeyFacts(cachedShell, settings.collapsedFields, results);
     applyHeightMode(cachedShell.panel);
     if (NS.log.debugEnabled) {
       const summary = Object.fromEntries(
@@ -5628,26 +6543,22 @@
 
   /* If any selected field is still missing, keep polling for a while. SN
    * renders fields asynchronously and the initial mount often precedes the
-   * final field paint. Combined with the mutation observer below, this
-   * guarantees the panel converges without any user action. */
+   * final field paint.
+   *
+   * A blank field looks the same as one that has not loaded yet, and most
+   * records have a few, so each record gets one window. After that the slower
+   * revalidate timer and the observers pick up late changes. */
   function maybeScheduleCompletionPoll(results) {
-    const missing = settings.selectedFields.some((key) => !results[key] || !results[key].found);
+    const missing = fieldLayout.wantedKeys(settings).some((key) => !results[key] || !results[key].found);
     if (!missing) {
-      if (completionTimer) { clearTimeout(completionTimer); completionTimer = null; }
-      completionDeadline = 0;
-      completionPollDelay = HYDRATION_POLL_MS;
+      resetCompletionPoll();
       return;
     }
-    if (completionTimer) return;
-    if (!completionDeadline) {
-      completionDeadline = Date.now() + HYDRATION_TIMEOUT_MS;
-      completionPollDelay = HYDRATION_POLL_MS;
-    }
+    if (completionTimer || completionPollSpent) return;
+    if (!completionDeadline) completionDeadline = Date.now() + HYDRATION_TIMEOUT_MS;
     if (Date.now() > completionDeadline) {
       log.debug('completion poll gave up; some fields still missing');
-      completionTimer = null;
-      completionDeadline = 0;
-      completionPollDelay = HYDRATION_POLL_MS;
+      completionPollSpent = true;
       return;
     }
     const nextDelay = completionPollDelay;
@@ -5677,14 +6588,24 @@
   function scheduleRefresh(immediate, opts = {}) {
     if (state !== S.MOUNTED && state !== S.WAITING && state !== S.DEGRADED) return;
     if (opts.resetRevalidate && state === S.MOUNTED) restartRevalidateTimer();
+
+    // Merge with a pending request, so a page change right after the user
+    // pressed Refresh neither delays nor weakens it.
+    const now = Date.now();
+    const previous = pendingRefresh;
+    const request = {
+      firstRequestedAt: previous ? previous.firstRequestedAt : now,
+      immediate: Boolean(immediate || (previous && previous.immediate)),
+      resetSectionExpansion: Boolean(opts.resetSectionExpansion || (previous && previous.resetSectionExpansion))
+    };
     clearScheduledRefresh();
-    const delay = typeof opts.delay === 'number'
-      ? Math.max(0, opts.delay)
-      : (immediate ? 0 : REFRESH_DEBOUNCE_MS);
+    const delay = request.immediate
+      ? 0
+      : Math.max(0, Math.min(REFRESH_DEBOUNCE_MS, request.firstRequestedAt + REFRESH_MAX_WAIT_MS - now));
+
     const run = () => {
-      refreshDebounceTimer = null;
-      refreshDebounceMode = '';
-      if (opts.resetSectionExpansion) resetSectionExpansionTracking();
+      pendingRefresh = null;
+      if (request.resetSectionExpansion) resetSectionExpansionTracking();
       const liveId = liveRecordId();
       if (liveId && liveId !== currentRecordId) {
         evaluate();
@@ -5696,23 +6617,20 @@
       }
       if (!ui.existing()) {
         log.debug('panel missing, rebuilding');
-        cachedShell = buildPanel();
-        if (currentRecordId) cachedShell.panel.setAttribute('data-record-id', currentRecordId);
-        ui.mountInto(cachedShell.panel);
-        applyHeightMode(cachedShell.panel);
-        if (!settings.panelFullHeight) {
-          ui.attachResize(cachedShell, settings.panelHeightPercent, persistHeight);
-        }
+        cachedShell = null;
+        lastResultsKey = '';
+        ensurePanelMounted();
       }
       rerenderValues();
     };
-    if (opts.idle && typeof root.requestIdleCallback === 'function') {
-      refreshDebounceMode = 'idle';
-      refreshDebounceTimer = root.requestIdleCallback(run, { timeout: delay });
-      return;
+
+    if (opts.idle) {
+      request.cancel = whenIdleAfter(run, delay).cancel;
+    } else {
+      const timer = setTimeout(run, delay);
+      request.cancel = () => clearTimeout(timer);
     }
-    refreshDebounceMode = 'timeout';
-    refreshDebounceTimer = setTimeout(run, delay);
+    pendingRefresh = request;
   }
 
   NS.controller = { init, _state: () => state };

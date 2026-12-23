@@ -153,7 +153,8 @@
       const stored = await chrome.storage.local.get(DISCOVERY_STORAGE_KEY);
       return normalizeFields(stored[DISCOVERY_STORAGE_KEY]);
     } catch (error) {
-      log.error('read failed, using empty discovery list', error);
+      if (NS.extensionContext.isInvalidated(error)) log.debug('extension reloaded during read');
+      else log.error('read failed, using empty discovery list', error);
       return [];
     }
   }
@@ -165,6 +166,10 @@
         [DISCOVERY_STORAGE_KEY]: clone(normalized)
       });
     } catch (error) {
+      if (NS.extensionContext.isInvalidated(error)) {
+        log.debug('extension reloaded during write; skipping');
+        return normalized;
+      }
       log.error('write failed', error);
       throw error;
     }

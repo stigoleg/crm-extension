@@ -2,6 +2,7 @@
   'use strict';
   const NS = (root.SNCRM = root.SNCRM || {});
   const log = NS.log.make('extract');
+  const { parentElementOrHost, textOf } = NS.dom;
   const {
     byKey,
     findByLabel,
@@ -94,13 +95,6 @@
     return results;
   }
 
-  function parentElementOrHost(node) {
-    if (!node) return null;
-    if (node.parentElement) return node.parentElement;
-    const rootNode = node.getRootNode && node.getRootNode();
-    return rootNode && rootNode.host instanceof Element ? rootNode.host : null;
-  }
-
   function ancestorElements(node, stopEl) {
     const out = [];
     let cur = node instanceof Element ? node : parentElementOrHost(node);
@@ -110,12 +104,6 @@
       cur = parentElementOrHost(cur);
     }
     return out;
-  }
-
-  function textOf(el) {
-    if (!el) return '';
-    const t = (el.innerText || el.textContent || '').replace(NBSP_RE, ' ');
-    return t.replace(WHITESPACE_RE, ' ').trim();
   }
 
   function matchesSelector(el, selector) {
@@ -203,6 +191,7 @@
       byDataFieldName: new Map(),
       byDataName: new Map(),
       sectionByElement: new WeakMap(),
+      sectionHeaderByElement: new WeakMap(),
       ariaLabelsByFieldKey: new Map(),
       ariaRefsById: new Map(),
       labelsByForId: new Map(),
@@ -214,14 +203,17 @@
     };
 
     let currentSection = '';
+    let currentHeader = null;
     for (const el of deepTraversalFor(rootEl)) {
       if (!(el instanceof Element)) continue;
 
       if (matchesSelector(el, SECTION_HEADER_SELECTOR)) {
         const sectionName = normalizeText(textOf(el));
         if (sectionName) currentSection = sectionName;
-      } else if (currentSection) {
-        context.sectionByElement.set(el, currentSection);
+        currentHeader = el;
+      } else {
+        if (currentSection) context.sectionByElement.set(el, currentSection);
+        if (currentHeader) context.sectionHeaderByElement.set(el, currentHeader);
       }
 
       const name = el.getAttribute('name');
@@ -282,7 +274,7 @@
   }
 
   function pushTextPart(out, seen, value) {
-    const text = textOf(value);
+    const text = typeof value === 'string' ? normalizeText(value) : textOf(value);
     const normalized = normalizeText(text);
     if (!normalized || seen.has(normalized)) return;
     seen.add(normalized);
@@ -982,6 +974,8 @@
    * rendered text is empty. */
   function readComponentValue(el) {
     if (!el || !isVisible(el)) return '';
+    // The text inside a plain control is its initial value, not the current one.
+    if (/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) return readValueFrom(el);
     const badges = badgeItemsFrom(el);
     if (badges.length) return badgeHit(badges);
     const text = textOf(el);
@@ -1007,6 +1001,14 @@
     return candidates.includes(norm);
   }
 
+  /* Keep separate pills separate: joining them loses the boundaries as soon as
+   * a name contains a comma. */
+  function foundResult(key, hit, source) {
+    const result = { key, found: true, value: hit.value, source };
+    if (Array.isArray(hit.badges) && hit.badges.length) result.badges = hit.badges;
+    return result;
+  }
+
   function extractField(rootEl, key, context = extractionContextFor(rootEl)) {
     const field = byKey[key];
     if (!field) return { key, found: false, value: '', source: 'unknown-key' };
@@ -1019,7 +1021,7 @@
           continue;
         }
         log.debug(`found ${key} via ${hit.source}`);
-        return { key, found: true, value: hit.value, source: hit.source };
+        return foundResult(key, hit, hit.source);
       } catch (e) {
         log.debug(`strategy threw for ${key}`, e && e.message);
       }
@@ -1033,7 +1035,7 @@
           if (!hit || !hit.value) continue;
           if (looksLikeOwnLabel(field, hit.value)) continue;
           log.debug(`found ${key} via body fallback ${hit.source}`);
-          return { key, found: true, value: hit.value, source: `body-fallback:${hit.source}` };
+          return foundResult(key, hit, `body-fallback:${hit.source}`);
         } catch (e) {
           log.debug(`body fallback strategy threw for ${key}`, e && e.message);
         }
@@ -1050,6 +1052,37 @@
     return out;
   }
 
+  /* Find the field itself on the form, whether or not it has a value. Uses the
+   * same index and order of trust as extraction. Returns
+   *   { el, visible, header }  — `header` is the section heading above it —
+   * or null when the form does not contain the field. */
+  function locateField(rootEl, key) {
+    const field = byKey[key];
+    const context = field && extractionContextFor(rootEl);
+    if (!context) return null;
+    const found = [];
+    const add = (map, name) => { if (name) found.push(...(map.get(name) || [])); };
+    for (const name of [field.key, field.hint]) {
+      add(context.byName, name);
+      add(context.byDataField, name);
+      add(context.byDataFieldName, name);
+      add(context.byDataName, name);
+    }
+    for (const label of context.ariaLabelsByFieldKey.get(key) || []) add(context.ariaRefsById, label.id);
+    for (const label of context.labelsForByFieldKey.get(key) || []) add(context.elementsById, label.getAttribute('for'));
+    for (const dt of context.dtsByFieldKey.get(key) || []) found.push(dt.nextElementSibling || dt);
+    for (const map of [context.labelTextByFieldKey, context.linkLabelByFieldKey]) {
+      for (const label of map.get(key) || []) found.push(label.nextElementSibling || label);
+    }
+
+    const visible = found.find(isVisible);
+    const el = visible || found[0];
+    if (el) return { el, visible: Boolean(visible), header: context.sectionHeaderByElement.get(el) || null };
+    // Links can sit outside the record's own container; extraction looks there too.
+    const body = rootEl.ownerDocument.body;
+    return field.renderAs === 'link' && rootEl !== body ? locateField(body, key) : null;
+  }
+
   /* Detect whether the record content looks hydrated enough to try extracting.
    * We require at least one visible field probe inside the resolved scope so
    * generic labels elsewhere in the page cannot mark the record as ready. */
@@ -1061,6 +1094,7 @@
   NS.extractors = {
     extractField,
     extractAll,
+    locateField,
     discoverFields,
     isHydrated,
     deepQueryAll,

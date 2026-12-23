@@ -5,7 +5,7 @@ const path = require('path');
 const vm = require('vm');
 
 const constantsSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'shared', 'constants.js'), 'utf8');
-const discoverySrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'shared', 'discovery-storage.js'), 'utf8');
+const discoverySrc = require('./helpers/scripts').sourceOf('src/shared/discovery-storage.js');
 
 let passed = 0;
 let failed = 0;

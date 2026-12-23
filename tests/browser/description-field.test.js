@@ -4,14 +4,16 @@ const assert = require('assert/strict');
 const path = require('path');
 const { pathToFileURL } = require('url');
 const { chromium } = require('playwright');
+const { launchOptions } = require('./launch');
 
-const ROOT = path.join(__dirname, '..');
+const ROOT = path.join(__dirname, '..', '..');
 const FIXTURE_URL = pathToFileURL(
-  path.join(__dirname, 'fixtures', 'original-description-enhancer.fixture.html')
+  path.join(ROOT, 'tests', 'fixtures', 'original-description-enhancer.fixture.html')
 ).href;
 const STYLE_PATH = path.join(ROOT, 'src', 'content', 'styles.css');
 const FIELD_REGISTRY_PATH = path.join(ROOT, 'src', 'content', 'field-registry.js');
 const EXTRACTORS_PATH = path.join(ROOT, 'src', 'content', 'extractors.js');
+const DOM_HELPERS_PATH = path.join(ROOT, 'src', 'shared', 'dom.js');
 const ENHANCER_PATH = path.join(ROOT, 'src', 'content', 'original-description-enhancer.js');
 
 const bootstrapScript = `
@@ -58,6 +60,7 @@ async function withPage(browser, fn) {
     await page.addStyleTag({ path: STYLE_PATH });
     await page.addScriptTag({ content: bootstrapScript });
     await page.addScriptTag({ path: FIELD_REGISTRY_PATH });
+    await page.addScriptTag({ path: DOM_HELPERS_PATH });
     await page.addScriptTag({ path: EXTRACTORS_PATH });
     await page.addScriptTag({ path: ENHANCER_PATH });
     await fn(page);
@@ -154,7 +157,7 @@ async function runTest(name, fn, browser) {
 
 async function main() {
   console.log('original description enhancer browser smoke');
-  const browser = await chromium.launch({ headless: true });
+  const browser = await chromium.launch(launchOptions());
   try {
     await runTest('styled mode keeps field and custom bottom handle visible and draggable', async () => {
       await withPage(browser, async (page) => {

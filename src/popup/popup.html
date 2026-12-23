@@ -25,6 +25,8 @@
     .label { color: var(--muted); font-size: 12px; }
     .value { font-weight: 500; }
     .row { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
+    .row[hidden] { display: none; }
+    .row select { flex: 1; min-width: 0; font: inherit; padding: 3px 4px; }
     input[type="checkbox"] { margin: 0; }
     button {
       appearance: none; border: 1px solid var(--border); background: #fff;
@@ -59,6 +61,10 @@
         <input type="checkbox" id="expanded">
         <span>Start expanded</span>
       </label>
+      <label class="row" id="presetRow" hidden>
+        <span>Layout</span>
+        <select id="preset"></select>
+      </label>
       <label class="row">
         <input type="checkbox" id="debug">
         <span>Debug logging</span>
@@ -76,8 +82,12 @@
   <script src="../shared/constants.js"></script>
   <script src="../shared/log.js"></script>
   <script src="../shared/url.js"></script>
+  <script src="../shared/extension-context.js"></script>
+  <script src="../shared/field-layout.js"></script>
   <script src="../shared/storage.js"></script>
   <script src="../shared/messages.js"></script>
+  <script src="../content/field-registry.js"></script>
+  <script src="../shared/presets.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

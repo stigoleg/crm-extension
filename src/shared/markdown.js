@@ -34,46 +34,79 @@
       .replace(/'/g, '&#39;');
   }
 
+  /* Works on raw and on already escaped input: escaping never changes the
+   * characters that decide the scheme or host. A backslash counts as a slash
+   * because browsers treat `/\host` like `//host`. */
   function safeHref(raw) {
     const href = String(raw || '').trim();
     if (/^(https?:|mailto:)/i.test(href)) return href;
-    if (/^\/(?!\/)/.test(href)) return href;
+    if (/^\/(?![/\\])/.test(href)) return href;
     return '#';
   }
 
-  function renderInline(s) {
-    // Inline code first so its contents are protected from further rewriting.
-    const codeSlots = [];
-    s = s.replace(/`([^`]+)`/g, (_, c) => {
-      codeSlots.push(`<code>${c}</code>`);
-      return `\u0000CODE${codeSlots.length - 1}\u0000`;
-    });
+  /* `href` must already be HTML-escaped, which all source text is. */
+  function anchor(href, html) {
+    return `<a href="${href}" target="_blank" rel="noopener noreferrer">${html}</a>`;
+  }
+
+  function countOf(text, ch) {
+    return text.split(ch).length - 1;
+  }
+
+  /* Split a bare URL from the punctuation that merely follows it in a sentence.
+   * Closing brackets stay when the URL itself opened them. */
+  function splitUrlTail(raw) {
+    // Escaped angle brackets and quotes end a URL.
+    let url = raw.split(/&(?:lt|gt|quot|#39);/)[0];
+    for (;;) {
+      if (/[.,:!?*~]$/.test(url)) url = url.slice(0, -1);
+      else if (/;$/.test(url) && !/&[a-z0-9#]+;$/i.test(url)) url = url.slice(0, -1);
+      else if (/\)$/.test(url) && countOf(url, ')') > countOf(url, '(')) url = url.slice(0, -1);
+      else break;
+    }
+    return { url, tail: raw.slice(url.length) };
+  }
+
+  // Order matters: handle strong (**) before em (*).
+  function renderEmphasis(s) {
+    return s
+      .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
+      .replace(/__([^_\n]+)__/g, '<strong>$1</strong>')
+      .replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>')
+      .replace(/(^|[^_\w])_([^_\n]+)_/g, '$1<em>$2</em>')
+      .replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
+  }
+
+  function renderInline(source) {
+    /* Finished HTML is parked in slots and swapped in at the end, so later
+     * rules can never rewrite a URL, an attribute or code. NUL marks a slot and
+     * is stripped from the source first. */
+    const slots = [];
+    const hold = (html) => `\u0000${slots.push(html) - 1}\u0000`;
+    const release = (text) => text.replace(/\u0000(\d+)\u0000/g, (_, i) => release(slots[Number(i)]));
+
+    let s = source.replace(/\u0000/g, '');
+    s = s.replace(/`([^`]+)`/g, (_, code) => hold(`<code>${code}</code>`));
 
     // Links: [text](url)
-    s = s.replace(/\[([^\]]+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (_, text, url) => {
-      return `<a href="${escapeHtml(safeHref(url))}" target="_blank" rel="noopener noreferrer">${text}</a>`;
+    s = s.replace(/\[([^\]]+)\]\(([^)\s\u0000]+)(?:\s+&quot;.*?&quot;)?\)/g, (_, text, url) => (
+      hold(anchor(safeHref(url), renderEmphasis(text)))
+    ));
+
+    // Bare URLs
+    s = s.replace(/(^|[\s(]|&lt;|&quot;)(https?:\/\/[^\s<\u0000]+)/g, (_, before, raw) => {
+      const { url, tail } = splitUrlTail(raw);
+      return before + hold(anchor(url, url)) + tail;
     });
 
-    // Autolinks (bare URLs)
-    s = s.replace(/(^|\s)(https?:\/\/[^\s<]+)/g, (_, pre, url) => {
-      return `${pre}<a href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${url}</a>`;
-    });
-
-    // Bold, italic, strikethrough. Order matters: handle strong (**) before em (*).
-    s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
-    s = s.replace(/__([^_\n]+)__/g, '<strong>$1</strong>');
-    s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
-    s = s.replace(/(^|[^_\w])_([^_\n]+)_/g, '$1<em>$2</em>');
-    s = s.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
+    s = renderEmphasis(s);
 
     // Preserve every newline inside a paragraph as a hard break. ServiceNow
-     // text fields are free-form — users write one thought per line and
-     // expect those lines to stay distinct.
+    // text fields are free-form — users write one thought per line and
+    // expect those lines to stay distinct.
     s = s.replace(/\n/g, '<br>\n');
 
-    // Restore inline code placeholders.
-    s = s.replace(/\u0000CODE(\d+)\u0000/g, (_, i) => codeSlots[Number(i)]);
-    return s;
+    return release(s);
   }
 
   /* Collect list items starting at `start`. `markerRe` matches the current

@@ -3,13 +3,17 @@
 const fs = require('fs');
 const path = require('path');
 const { JSDOM } = require('jsdom');
+const { sourceOf } = require('./helpers/scripts');
+const { installClock } = require('./helpers/page');
 
 let passed = 0;
 let failed = 0;
 const pending = [];
+let queue = Promise.resolve();
 
 function test(name, fn) {
-  const run = Promise.resolve()
+  // One at a time: tests that share the event loop starve each other's timers.
+  queue = queue
     .then(fn)
     .then(() => {
       passed++;
@@ -21,7 +25,7 @@ function test(name, fn) {
       console.log(`       ${err.message}`);
       if (err.stack) console.log(err.stack.split('\n').slice(1).join('\n'));
     });
-  pending.push(run);
+  pending.push(queue);
 }
 
 function assert(condition, message) {
@@ -34,8 +38,12 @@ function assertEqual(actual, expected, message) {
   }
 }
 
+/* Tests run one at a time, each on the clock of the page it opened last. Real
+ * waits of a few milliseconds fail on a busy computer. */
+let clock = null;
+
 function delay(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+  return clock.tick(ms);
 }
 
 function installDomStubs(window) {
@@ -51,11 +59,7 @@ function installDomStubs(window) {
       set(value) { this.textContent = value; }
     });
   }
-  window.requestIdleCallback = (callback) => window.setTimeout(() => callback({
-    didTimeout: false,
-    timeRemaining() { return 1; }
-  }), 0);
-  window.cancelIdleCallback = (id) => window.clearTimeout(id);
+  clock = installClock(window, { idleGapMs: 1 });
   window.Element.prototype.getBoundingClientRect = function getBoundingClientRect() {
     return { width: 120, height: 24, top: 0, right: 120, bottom: 24, left: 0 };
   };
@@ -71,8 +75,7 @@ function makeDom(html, url) {
 }
 
 function loadScript(window, relPath) {
-  const src = fs.readFileSync(path.join(__dirname, '..', relPath), 'utf8');
-  window.eval(src);
+  window.eval(sourceOf(relPath));
 }
 
 function makeLog() {
@@ -635,7 +638,7 @@ async function run() {
     assert(labels.includes('Partner Focus'), 'expected discovered fields to be available to the overview renderer on first mount');
     assert(values.includes('Cloud'), 'expected the discovered field value to render from the live page');
 
-    window.dispatchEvent(new window.Event('beforeunload'));
+    window.dispatchEvent(new window.Event('pagehide'));
     dom.window.close();
   });
 
@@ -756,8 +759,6 @@ async function run() {
         }
       },
       ui: {
-        TOGGLE_SHOW: 'Expand',
-        TOGGLE_HIDE: 'Collapse',
         effectiveColumnCount(columns) {
           return columns || 2;
         },
@@ -782,6 +783,8 @@ async function run() {
           if (panel && panel.parentNode) panel.parentNode.removeChild(panel);
         },
         attachResize() {},
+        renderKeyFacts() {},
+        renderPresets() {},
         renderSkeleton(content) {
           content.textContent = 'loading';
         },
@@ -837,7 +840,7 @@ async function run() {
 
     assertEqual(renderValueCalls, 1, 'expected local discovery metadata changes to avoid rerendering when no detected field is selected');
 
-    window.dispatchEvent(new window.Event('beforeunload'));
+    window.dispatchEvent(new window.Event('pagehide'));
     dom.window.close();
   });
 

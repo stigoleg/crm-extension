@@ -1,6 +1,6 @@
 (function () {
   'use strict';
-  const { storage, discoveryStore, fieldRegistry } = self.SNCRM;
+  const { storage, discoveryStore, fieldRegistry, fieldLayout, presets, visitHistory } = self.SNCRM;
   const { STATIC_FIELDS, byKey, staticByKey, isDetectedKey } = fieldRegistry;
 
   const $ = (id) => document.getElementById(id);
@@ -13,6 +13,15 @@
   const largeOriginalDescriptionCb = $('largeOriginalDescription');
   const descriptionCopyFormatSelect = $('descriptionCopyFormat');
   const debugCb = $('debug');
+  const trackChangesCb = $('trackChanges');
+  const clearHistoryBtn = $('clearHistory');
+  const historyStatus = $('historyStatus');
+  const keyFactPickers = $('keyFactPickers');
+  const presetSelect = $('presetSelect');
+  const presetName = $('presetName');
+  const presetSource = $('presetSource');
+  const addPresetBtn = $('addPreset');
+  const deletePresetBtn = $('deletePreset');
   const detectedFieldsCard = $('detectedFieldsCard');
   const detectedFieldsHost = $('detectedFields');
   const fieldsHost = $('fields');
@@ -26,6 +35,8 @@
 
   let current = null;
   let saveTimer = null;
+  let saving = Promise.resolve();      // the last save, done or under way
+  let presetWork = Promise.resolve();  // the last change to the named layouts
   let dirtyKeys = new Set();
   let emptyIdSeed = 0;
   let draggingId = null;
@@ -39,62 +50,25 @@
     return JSON.parse(JSON.stringify(value));
   }
 
+  function sameSettings(a, b) {
+    return Object.keys(storage.DEFAULTS).every((key) => JSON.stringify(a[key]) === JSON.stringify(b[key]));
+  }
+
+  function discoverySignature(fields) {
+    return JSON.stringify((fields || []).map((f) => [f.key, f.label, f.group, f.renderAs, f.reason]));
+  }
+
   function buildPatch(keys) {
     const patch = {};
     for (const key of keys) patch[key] = cloneValue(current[key]);
     return patch;
   }
 
-  function selectedDetectedFieldKeys() {
-    return (current && Array.isArray(current.selectedFields) ? current.selectedFields : [])
-      .filter((key) => fieldRegistry.isDetectedKey(key));
-  }
-
-  function withSelectedDetectedFallbacks(fields) {
-    const out = Array.isArray(fields) ? fields.slice() : [];
-    const existing = new Set(out.map((field) => field && field.key).filter(Boolean));
-    for (const key of selectedDetectedFieldKeys()) {
-      if (existing.has(key)) continue;
-      out.push(fieldRegistry.createDetectedField({
-        key,
-        serviceNowName: fieldRegistry.serviceNowNameFromDetectedKey(key)
-      }));
-    }
-    return out;
-  }
-
   function applyDiscoveredFields(fields) {
     discoveredFields = Array.isArray(fields) ? fields.slice() : [];
-    fieldRegistry.refreshDiscoveredFields(withSelectedDetectedFallbacks(discoveredFields));
-  }
-
-  function detectedFieldMigrationPatch() {
-    if (!current || !Array.isArray(current.fieldLayout)) return null;
-    const nextFieldLayout = [];
-    const seen = new Set();
-    for (const item of current.fieldLayout) {
-      if (!item || item.type !== 'field') {
-        if (item) nextFieldLayout.push(item);
-        continue;
-      }
-      const canonicalKey = fieldRegistry.canonicalKey(item.key);
-      if (!canonicalKey || seen.has(canonicalKey)) continue;
-      seen.add(canonicalKey);
-      nextFieldLayout.push(canonicalKey === item.key ? item : { ...item, key: canonicalKey });
-    }
-    const nextSelectedFields = nextFieldLayout
-      .filter((item) => item && item.type === 'field' && typeof item.key === 'string')
-      .map((item) => item.key);
-    if (
-      JSON.stringify(nextFieldLayout) === JSON.stringify(current.fieldLayout) &&
-      JSON.stringify(nextSelectedFields) === JSON.stringify(current.selectedFields || [])
-    ) {
-      return null;
-    }
-    return {
-      fieldLayout: nextFieldLayout,
-      selectedFields: nextSelectedFields
-    };
+    fieldRegistry.refreshDiscoveredFields(
+      fieldLayout.withWantedDetected(discoveredFields, current, fieldRegistry)
+    );
   }
 
   function markDirty() {
@@ -133,10 +107,7 @@
   }
 
   function syncSelectedFieldsFromLayout() {
-    const seen = new Set();
-    current.selectedFields = (current.fieldLayout || [])
-      .filter((item) => item && item.type === 'field' && typeof item.key === 'string' && !seen.has(item.key) && seen.add(item.key))
-      .map((item) => item.key);
+    current.selectedFields = fieldLayout.keysOf(current.fieldLayout);
   }
 
   function ensureLayoutState() {
@@ -223,30 +194,96 @@
     if (saveTimer) clearTimeout(saveTimer);
     saveIndicator.textContent = 'Saving…';
     saveIndicator.classList.add('saving');
-    saveTimer = setTimeout(async () => {
-      saveTimer = null;
-      const keys = Array.from(dirtyKeys);
-      dirtyKeys = new Set();
-      const patch = buildPatch(keys);
-      try {
-        const next = await storage.set(patch);
-        const pendingLocal = buildPatch(Array.from(dirtyKeys));
-        current = next;
-        Object.assign(current, pendingLocal);
-        ensureLayoutState();
-        saveIndicator.textContent = 'Saved';
-        saveIndicator.classList.remove('saving');
-        setTimeout(() => {
-          if (saveIndicator.textContent === 'Saved') saveIndicator.textContent = '';
-        }, 1200);
-        if (dirtyKeys.size) scheduleSave();
-      } catch (_e) {
-        keys.forEach((key) => dirtyKeys.add(key));
-        saveIndicator.textContent = 'Save failed';
-        saveIndicator.classList.remove('saving');
-      }
-    }, 200);
+    saveTimer = setTimeout(save, 200);
   }
+
+  function save() {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    saving = saving.then(writeDirtyKeys);
+    return saving;
+  }
+
+  async function writeDirtyKeys() {
+    const keys = Array.from(dirtyKeys);
+    dirtyKeys = new Set();
+    const patch = buildPatch(keys);
+    try {
+      const next = await storage.set(patch);
+      const pendingLocal = buildPatch(Array.from(dirtyKeys));
+      current = next;
+      Object.assign(current, pendingLocal);
+      ensureLayoutState();
+      saveIndicator.textContent = 'Saved';
+      saveIndicator.classList.remove('saving');
+      setTimeout(() => {
+        if (saveIndicator.textContent === 'Saved') saveIndicator.textContent = '';
+      }, 1200);
+      if (dirtyKeys.size) scheduleSave();
+    } catch (_e) {
+      keys.forEach((key) => dirtyKeys.add(key));
+      showSaveFailed();
+    }
+  }
+
+  function showSaveFailed() {
+    saveIndicator.textContent = 'Save failed';
+    saveIndicator.classList.remove('saving');
+  }
+
+  /* Save everything now. Throws when something could not be saved. */
+  async function flushSave() {
+    do await (saveTimer ? save() : saving); while (saveTimer);
+    if (dirtyKeys.size) throw new Error('unsaved changes');
+  }
+
+  /* ----- Named layouts ----- */
+
+  async function renderPresets() {
+    const { all, active } = await presets.list();
+    const isFull = all.length >= presets.MAX_PRESETS;
+    presetSelect.replaceChildren(...all.map(({ id, name }) => new Option(name, id)));
+    presetSelect.value = active.id;
+    // Leave a name alone while it is being typed.
+    if (document.activeElement !== presetName || presetName.value === presetName.defaultValue) {
+      presetName.value = active.name;
+    }
+    presetName.defaultValue = active.name;
+    if (all.length < 2 && document.activeElement === deletePresetBtn) presetSelect.focus();
+    deletePresetBtn.disabled = all.length < 2;
+    addPresetBtn.disabled = isFull;
+    addPresetBtn.title = isFull ? `There can be at most ${presets.MAX_PRESETS} layouts` : '';
+  }
+
+  /* One at a time, and only after pending edits are stored: those belong to
+   * the layout they were made in. */
+  function changePresets(action) {
+    presetWork = presetWork
+      .then(flushSave)
+      .then(action)
+      .catch(showSaveFailed)
+      .then(renderPresets);
+  }
+
+  presetSelect.addEventListener('change', () => {
+    const id = presetSelect.value;
+    changePresets(() => presets.switchTo(id));
+  });
+  addPresetBtn.addEventListener('click', () => {
+    const source = presetSource.value;
+    changePresets(() => presets.create(source));
+  });
+  presetName.addEventListener('change', () => {
+    const id = presetSelect.value;
+    const name = presetName.value;
+    presetName.value = presetName.defaultValue;
+    changePresets(() => presets.rename(id, name));
+  });
+  deletePresetBtn.addEventListener('click', () => {
+    const id = presetSelect.value;
+    if (!window.confirm(`Delete the layout “${presetName.defaultValue}”?`)) return;
+    changePresets(() => presets.remove(id));
+  });
 
   /* ----- Layout grid (drag, resize, spacers) ----- */
 
@@ -642,6 +679,47 @@
     scheduleSave();
   });
   bindToggle(debugCb, 'debug');
+  bindToggle(trackChangesCb, 'trackChanges');
+
+  clearHistoryBtn.addEventListener('click', async () => {
+    historyStatus.textContent = '';
+    const ok = await visitHistory.clear().then(() => true, () => false);
+    historyStatus.textContent = ok ? 'History cleared.' : 'Couldn’t clear the history.';
+  });
+
+  /* ----- Key facts ----- */
+
+  function renderKeyFactPickers() {
+    const groups = new Map();
+    for (const field of fieldRegistry.FIELDS) {
+      if (field.renderAs === 'markdown') continue; // too long for one line
+      if (!groups.has(field.group)) groups.set(field.group, []);
+      groups.get(field.group).push(field);
+    }
+    const pickers = Array.from({ length: fieldLayout.MAX_KEY_FACTS }, (_, index) => {
+      const select = document.createElement('select');
+      select.setAttribute('aria-label', `Key fact ${index + 1}`);
+      select.append(new Option('None', ''));
+      for (const [name, fields] of groups) {
+        const group = document.createElement('optgroup');
+        group.label = name;
+        group.append(...fields.map((field) => new Option(field.label, field.key)));
+        select.append(group);
+      }
+      select.value = current.collapsedFields[index] || '';
+      select.addEventListener('change', () => {
+        // Choosing a field that is already shown moves it here.
+        pickers.forEach((other) => {
+          if (other !== select && other.value === select.value) other.value = '';
+        });
+        current.collapsedFields = pickers.map((picker) => picker.value).filter(Boolean);
+        markDirty('collapsedFields');
+        scheduleSave();
+      });
+      return select;
+    });
+    keyFactPickers.replaceChildren(...pickers);
+  }
 
   /* ----- Bulk actions ----- */
 
@@ -679,6 +757,9 @@
     current.largeOriginalDescription = defaults.largeOriginalDescription;
     current.descriptionCopyFormat = defaults.descriptionCopyFormat;
     current.panelHeightPercent = defaults.panelHeightPercent;
+    current.originalDescriptionHeight = defaults.originalDescriptionHeight;
+    current.collapsedFields = cloneValue(defaults.collapsedFields);
+    current.trackChanges = defaults.trackChanges;
     current.debug = defaults.debug;
     current.columns = defaults.columns;
     syncSelectedFieldsFromLayout();
@@ -695,6 +776,9 @@
       'largeOriginalDescription',
       'descriptionCopyFormat',
       'panelHeightPercent',
+      'originalDescriptionHeight',
+      'collapsedFields',
+      'trackChanges',
       'debug',
       'columns'
     );
@@ -713,7 +797,9 @@
     descriptionCopyFormatSelect.value =
       current.descriptionCopyFormat === 'rich' ? 'rich' : 'markdown';
     debugCb.checked = current.debug;
+    trackChangesCb.checked = current.trackChanges;
     renderColumnsSegment();
+    renderKeyFactPickers();
     renderLayout();
     renderDetectedFields();
     renderFields();
@@ -723,9 +809,13 @@
 
   storage.onChange((next) => {
     if (!current) return;
+    renderPresets();
     if (dirtyKeys.size > 0) {
       for (const key of dirtyKeys) next[key] = cloneValue(current[key]);
     }
+    // Our own save comes back as a change too. Redrawing for it would throw
+    // away keyboard focus after every click.
+    if (sameSettings(next, current)) return;
     current = next;
     applyDiscoveredFields(discoveredFields);
     applyCurrentToControls();
@@ -733,8 +823,17 @@
 
   discoveryStore.onChange((nextFields) => {
     if (!current) return;
+    // Every visit to a record updates "last seen"; only redraw for real changes.
+    const unchanged = discoverySignature(nextFields) === discoverySignature(discoveredFields);
     applyDiscoveredFields(nextFields);
+    if (unchanged) return;
     applyCurrentToControls();
+  });
+
+  /* The user, or another extension, may have changed or taken the shortcut. */
+  chrome.commands.getAll().then((commands) => {
+    const toggle = commands.find((command) => command.name === 'toggle-panel');
+    $('shortcut').textContent = (toggle && toggle.shortcut) || 'no shortcut set';
   });
 
   /* ----- Boot ----- */
@@ -742,11 +841,12 @@
   Promise.all([storage.get(), discoveryStore.get()]).then(async ([nextSettings, nextFields]) => {
     current = nextSettings;
     applyDiscoveredFields(nextFields);
-    const migrationPatch = detectedFieldMigrationPatch();
+    const migrationPatch = fieldLayout.migrationPatch(current, fieldRegistry);
     if (migrationPatch) {
       current = await storage.set(migrationPatch);
       applyDiscoveredFields(discoveredFields);
     }
     applyCurrentToControls();
+    renderPresets();
   });
 })();

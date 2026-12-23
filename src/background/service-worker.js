@@ -1,5 +1,6 @@
 /* Minimal service worker.
  *   - Shows action badge per tab: "ON" on supported tabs, "" otherwise.
+ *   - Passes the keyboard shortcut on to the page.
  *   - Relays OPEN_OPTIONS requests (content script cannot open options directly).
  *   - Answers GET_STATUS for the popup by checking the active tab URL, so the
  *     popup works even when the content script has not yet loaded.
@@ -42,7 +43,6 @@ const CONTENT_STYLE_FILES = Object.freeze(
     ? CONTENT_SCRIPT_ENTRY.css.slice()
     : []
 );
-const confirmedContentScriptTabs = new Set();
 const pendingInjections = new Map();
 
 function normalizeSupportedUrl(tabUrl) {
@@ -57,13 +57,12 @@ function updateBadgeForTab(tabId, tabUrl) {
   chrome.action.setBadgeText({ tabId, text });
 }
 
+/* Ask the page every time. A remembered answer goes stale when the document is
+ * replaced, and Chrome stops this worker whenever it is idle. */
 async function hasContentScript(tabId) {
-  if (confirmedContentScriptTabs.has(tabId)) return true;
   try {
     const response = await chrome.tabs.sendMessage(tabId, { type: MSG.GET_STATUS });
-    const ok = Boolean(response && response.ok);
-    if (ok) confirmedContentScriptTabs.add(tabId);
-    return ok;
+    return Boolean(response && response.ok);
   } catch {
     return false;
   }
@@ -72,7 +71,6 @@ async function hasContentScript(tabId) {
 async function injectContentScript(tabId, tabUrl) {
   const supportedUrl = normalizeSupportedUrl(tabUrl);
   if (!tabId || !supportedUrl) return false;
-  if (confirmedContentScriptTabs.has(tabId)) return false;
   const pending = pendingInjections.get(tabId);
   if (pending && pending.url === supportedUrl) return pending.promise;
   if (!CONTENT_SCRIPT_FILES.length) return false;
@@ -91,7 +89,6 @@ async function injectContentScript(tabId, tabUrl) {
       target: { tabId },
       files: CONTENT_SCRIPT_FILES
     });
-    confirmedContentScriptTabs.add(tabId);
     return true;
   })().catch((e) => {
     swLog.debug('content script fallback skipped', {
@@ -135,6 +132,9 @@ function openOptions() {
   });
 }
 
+/* Also covers opening a record from a list without a page load: Chrome reports
+ * that as `loading` with the new URL, then `complete`. The address is only
+ * visible on hosts the manifest grants. */
 chrome.tabs.onUpdated.addListener((tabId, info, tab) => {
   if (info.status === 'loading' || info.url) {
     updateBadgeForTab(tabId, tab && tab.url);
@@ -155,25 +155,29 @@ chrome.tabs.onActivated.addListener(async ({ tabId }) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  confirmedContentScriptTabs.delete(tabId);
   pendingInjections.delete(tabId);
 });
 
-chrome.webNavigation.onCommitted.addListener(({ tabId, frameId, url: nextUrl }) => {
-  if (frameId !== 0) return;
-  confirmedContentScriptTabs.delete(tabId);
-  pendingInjections.delete(tabId);
-  updateBadgeForTab(tabId, nextUrl);
-});
-
-chrome.webNavigation.onHistoryStateUpdated.addListener(({ tabId, frameId, url: nextUrl }) => {
-  if (frameId !== 0) return;
-  updateBadgeForTab(tabId, nextUrl);
-  injectContentScript(tabId, nextUrl);
-});
+/* Tabs that were open during an install or update run no content script, or one
+ * cut off from the extension. Bring them up to date without a page reload. */
+async function injectIntoOpenTabs() {
+  const matches = Array.isArray(CONTENT_SCRIPT_ENTRY.matches) ? CONTENT_SCRIPT_ENTRY.matches : [];
+  if (!matches.length) return;
+  const tabs = await chrome.tabs.query({ url: matches });
+  await Promise.all(tabs.map((tab) => {
+    updateBadgeForTab(tab.id, tab.url);
+    return injectContentScript(tab.id, tab.url);
+  }));
+}
 
 chrome.runtime.onInstalled.addListener(() => {
-  swLog.info('installed');
+  injectIntoOpenTabs().catch((e) => swLog.warn('could not update open tabs', e));
+});
+
+/* The page may have no panel, which is not an error. */
+chrome.commands.onCommand.addListener((command, tab) => {
+  if (command !== 'toggle-panel' || !tab) return;
+  chrome.tabs.sendMessage(tab.id, { type: MSG.TOGGLE_PANEL }).catch(() => {});
 });
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
@@ -188,8 +192,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
 
   if (msg.type === MSG.GET_STATUS) {
-    (async () => {
-      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    chrome.tabs.query({ active: true, currentWindow: true }).then(([tab]) => {
       const tabUrl = tab && tab.url;
       sendResponse({
         ok: true,
@@ -197,7 +200,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         url: tabUrl || '',
         supported: url.isSupportedUrl(tabUrl || '')
       });
-    })();
+    }).catch((e) => sendResponse({ ok: false, error: String(e && e.message || e) }));
     return true;
   }
   return undefined;

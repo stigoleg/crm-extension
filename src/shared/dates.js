@@ -2,37 +2,36 @@
   'use strict';
   const NS = (root.SNCRM = root.SNCRM || {});
 
+  /* `new Date(2026, 1, 31)` silently becomes 3 March, so check that every part
+   * survived. */
+  function strictDate(y, mo, d, hh, mm, ss) {
+    const parts = [y, mo, d, hh || 0, mm || 0, ss || 0].map(Number);
+    const [year, month, day, hour, minute, second] = parts;
+    const date = new Date(year, month - 1, day, hour, minute, second);
+    const same = date.getFullYear() === year &&
+      date.getMonth() === month - 1 &&
+      date.getDate() === day &&
+      hour < 24 && minute < 60 && second < 60;
+    return same ? date : null;
+  }
+
   /* Parse common ServiceNow date formats. Handles:
    *   - DD.MM.YYYY            (e.g. 30.04.2026)
    *   - DD.MM.YYYY HH:MM[:SS] (e.g. 16.04.2026 14:00:00)
    *   - DD/MM/YYYY            (locale variant)
    *   - YYYY-MM-DD[ HH:MM:SS] (ISO-ish)
-   * Returns a Date in local time, or null if unparseable. */
+   * Returns a Date in local time, or null if unparseable or not a real date. */
   function parseSnDate(value) {
     if (!value || typeof value !== 'string') return null;
     const s = value.trim();
 
     // DD.MM.YYYY [HH:MM[:SS]] or DD/MM/YYYY [HH:MM[:SS]]
     let m = /^(\d{1,2})[./-](\d{1,2})[./-](\d{4})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?$/.exec(s);
-    if (m) {
-      const [, d, mo, y, hh, mm, ss] = m;
-      const date = new Date(
-        Number(y), Number(mo) - 1, Number(d),
-        Number(hh || 0), Number(mm || 0), Number(ss || 0)
-      );
-      return isNaN(date.getTime()) ? null : date;
-    }
+    if (m) return strictDate(m[3], m[2], m[1], m[4], m[5], m[6]);
 
     // YYYY-MM-DD [HH:MM:SS]
     m = /^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{2})(?::(\d{2}))?)?$/.exec(s);
-    if (m) {
-      const [, y, mo, d, hh, mm, ss] = m;
-      const date = new Date(
-        Number(y), Number(mo) - 1, Number(d),
-        Number(hh || 0), Number(mm || 0), Number(ss || 0)
-      );
-      return isNaN(date.getTime()) ? null : date;
-    }
+    if (m) return strictDate(m[1], m[2], m[3], m[4], m[5], m[6]);
     return null;
   }
 
