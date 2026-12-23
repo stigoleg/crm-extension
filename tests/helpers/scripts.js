@@ -16,6 +16,7 @@ const NEEDS = {
     'src/shared/visit-history.js'
   ],
   'src/content/extractors.js': ['src/shared/dom.js'],
+  'src/content/ui.js': ['src/content/top-bar.js'],
   'src/content/original-description-enhancer.js': ['src/shared/dom.js'],
   'src/options/options.js': [
     'src/shared/constants.js',

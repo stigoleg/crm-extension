@@ -34,8 +34,10 @@ Open any opportunity. The Overview panel appears at the top of the page.
 - **Expand / Collapse**, or `Alt+Shift+O` (`⌥⇧O` on a Mac). Change the shortcut
   at `chrome://extensions/shortcuts`.
 - **Key facts:** while collapsed, the panel shows up to four values beside its
-  buttons, such as Stage and Due Date. Choose them in the settings. They are
-  hidden on windows narrower than 1200 px.
+  buttons, such as Stage and Due Date. Choose them in the settings. Only as many
+  show as fit before ServiceNow's search field, in the order you chose. **+2**
+  means two more did not fit: point at it to read them, or click it to open the
+  panel. The hour of a deadline shows when it is today or tomorrow.
 - **Go to a field:** click a card to close the panel and focus that field on the
   form. Its section is opened if needed. For long text, click the label. With
   the keyboard, press Enter on the label.
