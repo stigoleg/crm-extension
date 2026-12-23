@@ -155,6 +155,59 @@
   border-color: #1e40af;
 }
 
+/* Key facts while collapsed. Like the rest of the header they let clicks
+ * through to the ServiceNow bar underneath. */
+#sncrm-overview-panel .sncrm-facts { display: none; }
+#sncrm-overview-panel.is-collapsed .sncrm-facts {
+  display: flex;
+  gap: 6px;
+  min-width: 0;
+}
+#sncrm-overview-panel .sncrm-fact,
+#sncrm-overview-panel .sncrm-status:not(:empty) {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  background: #fff;
+  border: 1px solid var(--sncrm-border-strong);
+  border-radius: 8px;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+  font-size: 12px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+#sncrm-overview-panel .sncrm-fact-label { color: var(--sncrm-muted); }
+#sncrm-overview-panel .sncrm-fact-value {
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 600;
+}
+@media (max-width: 1200px) {
+  #sncrm-overview-panel.is-collapsed .sncrm-facts { display: none; }
+}
+
+/* Field names lead to the field on the form. */
+#sncrm-overview-panel .sncrm-jump {
+  appearance: none;
+  padding: 0;
+  border: 0;
+  background: none;
+  text-align: left;
+  letter-spacing: inherit;
+  text-transform: inherit;
+  cursor: pointer;
+}
+#sncrm-overview-panel .sncrm-card { cursor: pointer; }
+#sncrm-overview-panel .sncrm-card:hover .sncrm-jump,
+#sncrm-overview-panel .sncrm-jump:hover { color: var(--sncrm-accent); }
+#sncrm-overview-panel .sncrm-jump:focus-visible {
+  outline: 2px solid var(--sncrm-accent);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
 /* Narrow screens: collapse the header to just the primary toggle, pinned
  * left-center with a 7px gutter. Refresh/Configure are hidden — users can
  * still reach Configure via the extension icon popup. */

@@ -46,6 +46,8 @@
     /* If true, the Description block grows to fit its content (no internal
      * scrollbar). The panel scrollbar takes over for very long content. */
     descriptionAutoHeight: true,
+    /* Key facts shown beside the buttons while the panel is collapsed. */
+    collapsedFields: ['stage', 'apps_status', 'due_date'],
     fieldLayout: fieldLayout.fromKeys(DEFAULT_FIELDS, DEFAULT_COLUMNS),
     selectedFields: DEFAULT_FIELDS.slice()
   });
@@ -88,6 +90,9 @@
     }
     if (typeof raw.panelFullHeight === 'boolean') out.panelFullHeight = raw.panelFullHeight;
     if (typeof raw.descriptionAutoHeight === 'boolean') out.descriptionAutoHeight = raw.descriptionAutoHeight;
+    if (Array.isArray(raw.collapsedFields)) {
+      out.collapsedFields = fieldLayout.normalizeKeys(raw.collapsedFields).slice(0, fieldLayout.MAX_KEY_FACTS);
+    }
     const hasFieldLayout = Array.isArray(raw.fieldLayout);
     const hasSelectedFields = Array.isArray(raw.selectedFields);
     if (hasFieldLayout) {

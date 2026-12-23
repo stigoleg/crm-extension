@@ -4,8 +4,8 @@
   "scripts": {
     "build:content": "node scripts/build-content-bundle.js",
     "check:bundle": "node scripts/build-content-bundle.js --check",
-    "test": "node --test tests/*.test.js",
-    "test:browser": "node --test tests/browser/*.test.js",
+    "test": "node --test --test-timeout=60000 tests/*.test.js",
+    "test:browser": "node --test --test-timeout=60000 tests/browser/*.test.js",
     "test:all": "npm run check:bundle && npm test && npm run test:browser"
   },
   "devDependencies": {

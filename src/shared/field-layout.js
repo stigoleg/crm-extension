@@ -5,6 +5,7 @@
   'use strict';
   const NS = (root.SNCRM = root.SNCRM || {});
   const MAX_COLUMNS = 4;
+  const MAX_KEY_FACTS = 4;
   const FULL_WIDTH_KEYS = new Set(['description', 'next_step', 'apps_comments']);
 
   /* Backwards-compatibility: the first registry used camelCase keys. Map old
@@ -81,8 +82,17 @@
     return out;
   }
 
+  /* Every field the panel needs to read: the cards, plus the key facts that
+   * show while it is collapsed. */
+  function wantedKeys(settings) {
+    return Array.from(new Set([
+      ...((settings && settings.selectedFields) || []),
+      ...((settings && settings.collapsedFields) || [])
+    ]));
+  }
+
   /* Fields found on the page start out as `detected:<name>`. Once the static
-   * registry learns a field, layouts must follow it to its permanent key.
+   * registry learns a field, settings must follow it to its permanent key.
    * Returns the settings to save, or null when nothing changes. */
   function migrationPatch(settings, registry) {
     if (!settings || !Array.isArray(settings.fieldLayout)) return null;
@@ -99,20 +109,24 @@
       seen.add(key);
       fieldLayout.push(key === item.key ? item : { ...item, key });
     }
-    const selectedFields = keysOf(fieldLayout);
-    const unchanged =
-      JSON.stringify(fieldLayout) === JSON.stringify(settings.fieldLayout) &&
-      JSON.stringify(selectedFields) === JSON.stringify(settings.selectedFields || []);
-    return unchanged ? null : { fieldLayout, selectedFields };
+    const patch = {
+      fieldLayout,
+      selectedFields: keysOf(fieldLayout),
+      collapsedFields: Array.from(new Set((settings.collapsedFields || []).map(registry.canonicalKey)))
+    };
+    const changed = Object.keys(patch).some((name) => (
+      JSON.stringify(patch[name]) !== JSON.stringify(settings[name] || [])
+    ));
+    return changed ? patch : null;
   }
 
-  /* Selected detected fields must stay known even when this computer has not
+  /* Detected fields in use must stay known even when this computer has not
    * seen them on a page yet: settings sync between computers, discoveries
    * do not. */
-  function withSelectedDetected(fields, selectedKeys, registry) {
+  function withWantedDetected(fields, settings, registry) {
     const out = Array.isArray(fields) ? fields.slice() : [];
     const known = new Set(out.map((field) => field && field.key));
-    for (const key of selectedKeys || []) {
+    for (const key of wantedKeys(settings)) {
       if (!registry.isDetectedKey(key) || known.has(key)) continue;
       out.push(registry.createDetectedField({
         key,
@@ -124,11 +138,13 @@
 
   NS.fieldLayout = {
     MAX_COLUMNS,
+    MAX_KEY_FACTS,
     fromKeys,
     keysOf,
     migrationPatch,
     normalize,
     normalizeKeys,
-    withSelectedDetected
+    wantedKeys,
+    withWantedDetected
   };
 })(typeof self !== 'undefined' ? self : globalThis);

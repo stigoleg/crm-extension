@@ -18,6 +18,7 @@ const sourceFiles = [
   'src/shared/messages.js',
   'src/shared/markdown.js',
   'src/shared/clipboard.js',
+  'src/shared/overview-export.js',
   'src/shared/dates.js',
   'src/content/field-registry.js',
   'src/content/extractors.js',

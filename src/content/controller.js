@@ -17,7 +17,7 @@
   // Longest a stream of page changes may hold back a refresh.
   const REFRESH_MAX_WAIT_MS = 2000;
   const COMPLETION_POLL_MAX_MS = Math.max(HYDRATION_POLL_MS, 5000);
-  const { isSupportedUrl, extractRecordId } = NS.url;
+  const { isSupportedUrl, extractRecordId, recordLink } = NS.url;
   const { whenIdleAfter } = NS.schedule;
   const { fieldLayout } = NS;
   const storage = NS.storage;
@@ -36,6 +36,7 @@
   };
   const {
     extractAll,
+    locateField,
     discoverFields = () => ({ discoveries: [], resolvedServiceNowNames: [] }),
     isHydrated,
     resolveActiveRecordScope,
@@ -57,6 +58,9 @@
   const APP_ROOT_SELECTOR = '[app-id][macroponent-namespace]';
   const SECTION_HEADER_SELECTOR = 'span.sn-section-header.collapsable';
   const SECTION_EXPANSION_SETTLE_MS = 50;
+  // How long a field in a closed section gets to appear after opening it.
+  const JUMP_RETRY_MS = 100;
+  const JUMP_MAX_TRIES = 15;
   // DOM events reach every content script instance on the page, including one
   // orphaned when the extension was reloaded or updated.
   const TAKEOVER_EVENT = 'sncrm:takeover';
@@ -147,10 +151,7 @@
   }
 
   function scopeProbeKeys() {
-    const selected = settings && Array.isArray(settings.selectedFields)
-      ? settings.selectedFields
-      : [];
-    return Array.from(new Set([...selected, ...ACTIVE_SCOPE_PROBE_KEYS]));
+    return Array.from(new Set([...fieldLayout.wantedKeys(settings), ...ACTIVE_SCOPE_PROBE_KEYS]));
   }
 
   function effectiveColumns() {
@@ -160,16 +161,13 @@
   }
 
   function selectedDetectedFieldKeys() {
-    const selected = settings && Array.isArray(settings.selectedFields)
-      ? settings.selectedFields
-      : [];
-    return selected.filter((key) => fieldRegistry.isDetectedKey(key));
+    return fieldLayout.wantedKeys(settings).filter((key) => fieldRegistry.isDetectedKey(key));
   }
 
   function applyDiscoveredFields(fields) {
     discoveryFields = Array.isArray(fields) ? fields.slice() : [];
     fieldRegistry.refreshDiscoveredFields(
-      fieldLayout.withSelectedDetected(discoveryFields, settings && settings.selectedFields, fieldRegistry)
+      fieldLayout.withWantedDetected(discoveryFields, settings, fieldRegistry)
     );
   }
 
@@ -382,7 +380,9 @@
     resetCompletionPoll();
     flushHeightSave();
     stopRevalidateTimer();
+    clearTimeout(jumpTimer);
     ui.remove();
+    lastResults = null;
     lastResultsKey = '';
     lastResponsiveColumns = null;
     cachedShell = null;
@@ -534,6 +534,11 @@
     if (msg.type === MSG.REFRESH) {
       refreshNow();
       sendResponse({ ok: true });
+      return true;
+    }
+    if (msg.type === MSG.TOGGLE_PANEL) {
+      togglePanel();
+      sendResponse({ ok: Boolean(cachedShell) });
       return true;
     }
     return undefined;
@@ -917,19 +922,78 @@
   function buildPanel() {
     const shell = ui.buildShell({
       collapsed: settings.defaultCollapsed || window.innerWidth < 720,
-      onToggle: (btn) => {
-        const panel = ui.existing();
-        if (!panel) return;
-        const collapsed = panel.classList.toggle('is-collapsed');
-        btn.textContent = collapsed ? ui.TOGGLE_SHOW : ui.TOGGLE_HIDE;
-        btn.setAttribute('aria-expanded', String(!collapsed));
-      },
+      onToggle: togglePanel,
+      onCopy: copyOverview,
+      onJump: jumpToField,
       onRefresh: refreshNow,
       onConfigure: () => {
         NS.messages.send({ type: MSG.OPEN_OPTIONS });
       }
     });
     return shell;
+  }
+
+  function togglePanel() {
+    if (!cachedShell) return;
+    ui.setCollapsed(cachedShell, !cachedShell.panel.classList.contains('is-collapsed'));
+  }
+
+  async function copyOverview() {
+    // Read the form again, so the copy holds what is on it right now.
+    markExtractorCacheDirty();
+    rerenderValues();
+    const shell = cachedShell;
+    if (!shell || !lastResults) return;
+    const overview = NS.overviewExport.build({
+      link: recordLink(location.href),
+      fields: settings.selectedFields.flatMap((key) => {
+        const meta = fieldRegistry.byKey[key];
+        const text = meta ? ui.displayText(meta, lastResults[key]) : '';
+        if (!text) return [];
+        return [{
+          label: meta.label,
+          text,
+          long: meta.renderAs === 'markdown',
+          href: meta.renderAs === 'link' && /^https?:/i.test(text) ? text : ''
+        }];
+      })
+    });
+    const ok = await NS.clipboard.copyOverview(overview, settings.descriptionCopyFormat).catch(() => false);
+    ui.notify(shell, ok ? 'Overview copied' : 'Couldn’t copy the overview');
+  }
+
+  /* Go to a field on the form: open its section if needed, get the panel out of
+   * the way, scroll there and focus it. The panel only closes once the field
+   * has been found. */
+  function jumpToField(key, tries = 0) {
+    const token = currentRecordId;
+    const shell = cachedShell;
+    if (!shell || !activeScope || isRenderTokenStale(token)) return;
+    markExtractorCacheDirty();
+    refreshExtractorCachesIfNeeded();
+    const target = locateField(activeScope, key);
+    if (target && target.visible) {
+      ui.setCollapsed(shell, true);
+      ui.revealField(target.el);
+      return;
+    }
+    if (tries === 0) openSectionOf(target);
+    if (tries >= JUMP_MAX_TRIES) {
+      ui.notify(shell, `“${fieldRegistry.byKey[key].label}” isn’t on this form`);
+      return;
+    }
+    clearTimeout(jumpTimer);
+    jumpTimer = setTimeout(() => {
+      if (token === currentRecordId) jumpToField(key, tries + 1);
+    }, JUMP_RETRY_MS);
+  }
+
+  /* A closed section either hides its fields or leaves them out of the page.
+   * In the second case there is no telling which section it is. */
+  function openSectionOf(target) {
+    const header = target && target.header;
+    if (!header) NS.sectionExpander.expandAll(activeScope);
+    else if (header.getAttribute('aria-expanded') === 'false') header.click();
   }
 
   /* Persist height changes from the drag handle. The in-memory settings
@@ -954,6 +1018,8 @@
 
   let cachedShell = null;
   let resizeControl = null;     // present while the panel has a drag handle
+  let jumpTimer = null;
+  let lastResults = null;       // latest extraction, for copying
   let lastResultsKey = '';      // fingerprint of the last rendered payload, used to skip no-op re-renders
   let completionTimer = null;   // polling fallback until all fields populated
   let completionDeadline = 0;
@@ -1210,7 +1276,8 @@
       return { stale: true };
     }
 
-    const results = extractAll(scope, settings.selectedFields);
+    const wantedKeys = fieldLayout.wantedKeys(settings);
+    const results = extractAll(scope, wantedKeys);
     if (isRenderTokenStale(token)) {
       log.debug('discarded extracted values for stale record', {
         token,
@@ -1225,9 +1292,10 @@
      * per-scope key guard inside scheduleDiscoveryScan keeps this cheap. */
     scheduleDiscoveryScan(token, scope);
 
+    lastResults = results;
     const responsiveColumns = effectiveColumns();
-    const key = token + '|' + resultsFingerprint(
-      settings.selectedFields,
+    const key = token + '|' + (settings.collapsedFields || []).join() + '|' + resultsFingerprint(
+      wantedKeys,
       results,
       settings.fieldLayout || [],
       settings.columns,
@@ -1247,6 +1315,7 @@
       descriptionAutoHeight: settings.descriptionAutoHeight,
       layout: settings.fieldLayout
     });
+    ui.renderKeyFacts(cachedShell, settings.collapsedFields, results);
     applyHeightMode(cachedShell.panel);
     if (NS.log.debugEnabled) {
       const summary = Object.fromEntries(
@@ -1266,7 +1335,7 @@
    * records have a few, so each record gets one window. After that the slower
    * revalidate timer and the observers pick up late changes. */
   function maybeScheduleCompletionPoll(results) {
-    const missing = settings.selectedFields.some((key) => !results[key] || !results[key].found);
+    const missing = fieldLayout.wantedKeys(settings).some((key) => !results[key] || !results[key].found);
     if (!missing) {
       resetCompletionPoll();
       return;

@@ -13,6 +13,7 @@
   const largeOriginalDescriptionCb = $('largeOriginalDescription');
   const descriptionCopyFormatSelect = $('descriptionCopyFormat');
   const debugCb = $('debug');
+  const keyFactPickers = $('keyFactPickers');
   const detectedFieldsCard = $('detectedFieldsCard');
   const detectedFieldsHost = $('detectedFields');
   const fieldsHost = $('fields');
@@ -56,7 +57,7 @@
   function applyDiscoveredFields(fields) {
     discoveredFields = Array.isArray(fields) ? fields.slice() : [];
     fieldRegistry.refreshDiscoveredFields(
-      fieldLayout.withSelectedDetected(discoveredFields, current && current.selectedFields, fieldRegistry)
+      fieldLayout.withWantedDetected(discoveredFields, current, fieldRegistry)
     );
   }
 
@@ -603,6 +604,40 @@
   });
   bindToggle(debugCb, 'debug');
 
+  /* ----- Key facts ----- */
+
+  function renderKeyFactPickers() {
+    const groups = new Map();
+    for (const field of fieldRegistry.FIELDS) {
+      if (field.renderAs === 'markdown') continue; // too long for one line
+      if (!groups.has(field.group)) groups.set(field.group, []);
+      groups.get(field.group).push(field);
+    }
+    const pickers = Array.from({ length: fieldLayout.MAX_KEY_FACTS }, (_, index) => {
+      const select = document.createElement('select');
+      select.setAttribute('aria-label', `Key fact ${index + 1}`);
+      select.append(new Option('None', ''));
+      for (const [name, fields] of groups) {
+        const group = document.createElement('optgroup');
+        group.label = name;
+        group.append(...fields.map((field) => new Option(field.label, field.key)));
+        select.append(group);
+      }
+      select.value = current.collapsedFields[index] || '';
+      select.addEventListener('change', () => {
+        // Choosing a field that is already shown moves it here.
+        pickers.forEach((other) => {
+          if (other !== select && other.value === select.value) other.value = '';
+        });
+        current.collapsedFields = pickers.map((picker) => picker.value).filter(Boolean);
+        markDirty('collapsedFields');
+        scheduleSave();
+      });
+      return select;
+    });
+    keyFactPickers.replaceChildren(...pickers);
+  }
+
   /* ----- Bulk actions ----- */
 
   selectAllBtn.addEventListener('click', () => {
@@ -640,6 +675,7 @@
     current.descriptionCopyFormat = defaults.descriptionCopyFormat;
     current.panelHeightPercent = defaults.panelHeightPercent;
     current.originalDescriptionHeight = defaults.originalDescriptionHeight;
+    current.collapsedFields = cloneValue(defaults.collapsedFields);
     current.debug = defaults.debug;
     current.columns = defaults.columns;
     syncSelectedFieldsFromLayout();
@@ -657,6 +693,7 @@
       'descriptionCopyFormat',
       'panelHeightPercent',
       'originalDescriptionHeight',
+      'collapsedFields',
       'debug',
       'columns'
     );
@@ -676,6 +713,7 @@
       current.descriptionCopyFormat === 'rich' ? 'rich' : 'markdown';
     debugCb.checked = current.debug;
     renderColumnsSegment();
+    renderKeyFactPickers();
     renderLayout();
     renderDetectedFields();
     renderFields();
@@ -703,6 +741,12 @@
     applyDiscoveredFields(nextFields);
     if (unchanged) return;
     applyCurrentToControls();
+  });
+
+  /* The user, or another extension, may have changed or taken the shortcut. */
+  chrome.commands.getAll().then((commands) => {
+    const toggle = commands.find((command) => command.name === 'toggle-panel');
+    $('shortcut').textContent = (toggle && toggle.shortcut) || 'no shortcut set';
   });
 
   /* ----- Boot ----- */

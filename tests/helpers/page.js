@@ -118,6 +118,7 @@ function makeChrome({ sync = {}, local = {}, onSend } = {}) {
         removeListener: (fn) => changeListeners.delete(fn)
       }
     },
+    commands: { async getAll() { return [{ name: 'toggle-panel', shortcut: 'Alt+Shift+P' }]; } },
     runtime: {
       id: 'test-extension',
       onMessage: {

@@ -125,3 +125,17 @@ test('a new field is named by its aria-label', () => {
   assert.equal(found.label, 'Bid class');
   host.remove();
 });
+
+test('a text area is read as it is now, with its line breaks', async () => {
+  const page = openRecord({
+    body: recordHtml({ description: '<textarea name="description">First line\n\n- point</textarea>' }),
+    settings: { fieldLayout: layout('account', 'description') }
+  });
+  await page.tick(1500);
+  const body = () => page.$('[data-sncrm-field="description"] .sncrm-md-body');
+  assert.equal(body().querySelector('li').textContent, 'point');
+  page.$('textarea').value = 'Edited';
+  await page.tick(5000);
+  assert.equal(body().textContent.trim(), 'Edited');
+  page.close();
+});

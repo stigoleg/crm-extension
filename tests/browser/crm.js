@@ -86,6 +86,23 @@ function useExtension(test) {
     return page;
   }
 
+  /* Collects what the extension copies, instead of writing to the clipboard of
+   * whoever runs the tests. Returns a function that reads the last copy. */
+  async function captureClipboard(page) {
+    await page.bringToFront();
+    await (await worker()).evaluate(async () => {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      // Runs beside the content script, which the page itself cannot reach.
+      await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        func: () => {
+          Clipboard.prototype.writeText = async (text) => { document.documentElement.dataset.copied = text; };
+        }
+      });
+    });
+    return () => page.evaluate(() => document.documentElement.dataset.copied);
+  }
+
   /* Waits until the panel shows the text, and returns everything it shows. */
   async function panelWith(page, text) {
     await page.waitForFunction((wanted) => {
@@ -123,7 +140,7 @@ function useExtension(test) {
     });
   });
 
-  return { extensionId, openPage, panelWith, storage, worker };
+  return { captureClipboard, extensionId, openPage, panelWith, storage, worker };
 }
 
 module.exports = { CRM, record, useExtension };

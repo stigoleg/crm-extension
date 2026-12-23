@@ -14,6 +14,12 @@
     "default_title": "ServiceNow CRM Overview",
     "default_popup": "src/popup/popup.html"
   },
+  "commands": {
+    "toggle-panel": {
+      "suggested_key": { "default": "Alt+Shift+O" },
+      "description": "Expand or collapse the opportunity overview"
+    }
+  },
   "options_ui": {
     "page": "src/options/options.html",
     "open_in_tab": true

@@ -29,6 +29,7 @@
     MSG: {
       GET_STATUS: 'sncrm/get-status',
       REFRESH: 'sncrm/refresh',
+      TOGGLE_PANEL: 'sncrm/toggle-panel',
       OPEN_OPTIONS: 'sncrm/open-options'
     }
   });
@@ -86,7 +87,14 @@
     return seg || null;
   }
 
-  NS.url = { isSupportedUrl, extractRecordId };
+  /* A link to the record itself, without the tab, filters or tracking that the
+   * current address may carry. */
+  function recordLink(url) {
+    const id = isSupportedUrl(url) ? extractRecordId(url) : null;
+    return id ? parse(url).origin + SUPPORTED_PATH_PREFIX + id : '';
+  }
+
+  NS.url = { isSupportedUrl, extractRecordId, recordLink };
 })(typeof self !== 'undefined' ? self : globalThis);
 
 /* src/shared/schedule.js */
@@ -182,6 +190,7 @@
   'use strict';
   const NS = (root.SNCRM = root.SNCRM || {});
   const MAX_COLUMNS = 4;
+  const MAX_KEY_FACTS = 4;
   const FULL_WIDTH_KEYS = new Set(['description', 'next_step', 'apps_comments']);
 
   /* Backwards-compatibility: the first registry used camelCase keys. Map old
@@ -258,8 +267,17 @@
     return out;
   }
 
+  /* Every field the panel needs to read: the cards, plus the key facts that
+   * show while it is collapsed. */
+  function wantedKeys(settings) {
+    return Array.from(new Set([
+      ...((settings && settings.selectedFields) || []),
+      ...((settings && settings.collapsedFields) || [])
+    ]));
+  }
+
   /* Fields found on the page start out as `detected:<name>`. Once the static
-   * registry learns a field, layouts must follow it to its permanent key.
+   * registry learns a field, settings must follow it to its permanent key.
    * Returns the settings to save, or null when nothing changes. */
   function migrationPatch(settings, registry) {
     if (!settings || !Array.isArray(settings.fieldLayout)) return null;
@@ -276,20 +294,24 @@
       seen.add(key);
       fieldLayout.push(key === item.key ? item : { ...item, key });
     }
-    const selectedFields = keysOf(fieldLayout);
-    const unchanged =
-      JSON.stringify(fieldLayout) === JSON.stringify(settings.fieldLayout) &&
-      JSON.stringify(selectedFields) === JSON.stringify(settings.selectedFields || []);
-    return unchanged ? null : { fieldLayout, selectedFields };
+    const patch = {
+      fieldLayout,
+      selectedFields: keysOf(fieldLayout),
+      collapsedFields: Array.from(new Set((settings.collapsedFields || []).map(registry.canonicalKey)))
+    };
+    const changed = Object.keys(patch).some((name) => (
+      JSON.stringify(patch[name]) !== JSON.stringify(settings[name] || [])
+    ));
+    return changed ? patch : null;
   }
 
-  /* Selected detected fields must stay known even when this computer has not
+  /* Detected fields in use must stay known even when this computer has not
    * seen them on a page yet: settings sync between computers, discoveries
    * do not. */
-  function withSelectedDetected(fields, selectedKeys, registry) {
+  function withWantedDetected(fields, settings, registry) {
     const out = Array.isArray(fields) ? fields.slice() : [];
     const known = new Set(out.map((field) => field && field.key));
-    for (const key of selectedKeys || []) {
+    for (const key of wantedKeys(settings)) {
       if (!registry.isDetectedKey(key) || known.has(key)) continue;
       out.push(registry.createDetectedField({
         key,
@@ -301,12 +323,14 @@
 
   NS.fieldLayout = {
     MAX_COLUMNS,
+    MAX_KEY_FACTS,
     fromKeys,
     keysOf,
     migrationPatch,
     normalize,
     normalizeKeys,
-    withSelectedDetected
+    wantedKeys,
+    withWantedDetected
   };
 })(typeof self !== 'undefined' ? self : globalThis);
 
@@ -359,6 +383,8 @@
     /* If true, the Description block grows to fit its content (no internal
      * scrollbar). The panel scrollbar takes over for very long content. */
     descriptionAutoHeight: true,
+    /* Key facts shown beside the buttons while the panel is collapsed. */
+    collapsedFields: ['stage', 'apps_status', 'due_date'],
     fieldLayout: fieldLayout.fromKeys(DEFAULT_FIELDS, DEFAULT_COLUMNS),
     selectedFields: DEFAULT_FIELDS.slice()
   });
@@ -401,6 +427,9 @@
     }
     if (typeof raw.panelFullHeight === 'boolean') out.panelFullHeight = raw.panelFullHeight;
     if (typeof raw.descriptionAutoHeight === 'boolean') out.descriptionAutoHeight = raw.descriptionAutoHeight;
+    if (Array.isArray(raw.collapsedFields)) {
+      out.collapsedFields = fieldLayout.normalizeKeys(raw.collapsedFields).slice(0, fieldLayout.MAX_KEY_FACTS);
+    }
     const hasFieldLayout = Array.isArray(raw.fieldLayout);
     const hasSelectedFields = Array.isArray(raw.selectedFields);
     if (hasFieldLayout) {
@@ -1146,7 +1175,65 @@
     return writePlain(doc, String(text));
   }
 
-  NS.clipboard = { copyDescription };
+  /* Copy text that already exists as both Markdown and HTML. */
+  function copyOverview({ markdown, html }, format) {
+    return format === 'rich' ? writeRich(document, markdown, html) : writePlain(document, markdown);
+  }
+
+  NS.clipboard = { copyDescription, copyOverview };
+})(typeof self !== 'undefined' ? self : globalThis);
+
+/* src/shared/overview-export.js */
+/* Turns the overview into text for an e-mail, a chat or a document.
+ *
+ * Markdown and HTML are built side by side from the same list. Running the
+ * Markdown through the renderer instead would treat every value as markup, so
+ * a name like `snake_case_name` would lose its underscores. */
+(function (root) {
+  'use strict';
+  const NS = (root.SNCRM = root.SNCRM || {});
+  const LINK_TEXT = 'Open in ServiceNow';
+
+  /* `fields`: filled-in fields in display order, as { label, text, long, href }.
+   * `long` marks Markdown text, which gets a heading of its own. */
+  function build({ fields, link }) {
+    const { escapeHtml, render } = NS.markdown;
+    const markdown = [];
+    const html = [];
+    let list = null;
+
+    const endList = () => {
+      if (!list) return;
+      markdown.push(list.map((f) => `- **${f.label}:** ${f.text}`).join('\n'));
+      html.push(`<ul>${list.map((f) => {
+        const value = f.href
+          ? `<a href="${escapeHtml(f.href)}">${escapeHtml(f.text)}</a>`
+          : escapeHtml(f.text);
+        return `<li><strong>${escapeHtml(f.label)}:</strong> ${value}</li>`;
+      }).join('')}</ul>`);
+      list = null;
+    };
+
+    for (const field of fields) {
+      if (!field.long) {
+        list = list || [];
+        list.push({ ...field, text: field.text.replace(/\s+/g, ' ').trim() });
+        continue;
+      }
+      endList();
+      markdown.push(`### ${field.label}`, field.text.trim());
+      html.push(`<h3>${escapeHtml(field.label)}</h3>`, render(field.text));
+    }
+    endList();
+
+    if (link) {
+      markdown.push(`[${LINK_TEXT}](${link})`);
+      html.push(`<p><a href="${escapeHtml(link)}">${LINK_TEXT}</a></p>`);
+    }
+    return { markdown: markdown.join('\n\n'), html: html.join('\n') };
+  }
+
+  NS.overviewExport = { build };
 })(typeof self !== 'undefined' ? self : globalThis);
 
 /* src/shared/dates.js */
@@ -1768,6 +1855,7 @@
       byDataFieldName: new Map(),
       byDataName: new Map(),
       sectionByElement: new WeakMap(),
+      sectionHeaderByElement: new WeakMap(),
       ariaLabelsByFieldKey: new Map(),
       ariaRefsById: new Map(),
       labelsByForId: new Map(),
@@ -1779,14 +1867,17 @@
     };
 
     let currentSection = '';
+    let currentHeader = null;
     for (const el of deepTraversalFor(rootEl)) {
       if (!(el instanceof Element)) continue;
 
       if (matchesSelector(el, SECTION_HEADER_SELECTOR)) {
         const sectionName = normalizeText(textOf(el));
         if (sectionName) currentSection = sectionName;
-      } else if (currentSection) {
-        context.sectionByElement.set(el, currentSection);
+        currentHeader = el;
+      } else {
+        if (currentSection) context.sectionByElement.set(el, currentSection);
+        if (currentHeader) context.sectionHeaderByElement.set(el, currentHeader);
       }
 
       const name = el.getAttribute('name');
@@ -2547,6 +2638,8 @@
    * rendered text is empty. */
   function readComponentValue(el) {
     if (!el || !isVisible(el)) return '';
+    // The text inside a plain control is its initial value, not the current one.
+    if (/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) return readValueFrom(el);
     const badges = badgeItemsFrom(el);
     if (badges.length) return badgeHit(badges);
     const text = textOf(el);
@@ -2623,6 +2716,37 @@
     return out;
   }
 
+  /* Find the field itself on the form, whether or not it has a value. Uses the
+   * same index and order of trust as extraction. Returns
+   *   { el, visible, header }  — `header` is the section heading above it —
+   * or null when the form does not contain the field. */
+  function locateField(rootEl, key) {
+    const field = byKey[key];
+    const context = field && extractionContextFor(rootEl);
+    if (!context) return null;
+    const found = [];
+    const add = (map, name) => { if (name) found.push(...(map.get(name) || [])); };
+    for (const name of [field.key, field.hint]) {
+      add(context.byName, name);
+      add(context.byDataField, name);
+      add(context.byDataFieldName, name);
+      add(context.byDataName, name);
+    }
+    for (const label of context.ariaLabelsByFieldKey.get(key) || []) add(context.ariaRefsById, label.id);
+    for (const label of context.labelsForByFieldKey.get(key) || []) add(context.elementsById, label.getAttribute('for'));
+    for (const dt of context.dtsByFieldKey.get(key) || []) found.push(dt.nextElementSibling || dt);
+    for (const map of [context.labelTextByFieldKey, context.linkLabelByFieldKey]) {
+      for (const label of map.get(key) || []) found.push(label.nextElementSibling || label);
+    }
+
+    const visible = found.find(isVisible);
+    const el = visible || found[0];
+    if (el) return { el, visible: Boolean(visible), header: context.sectionHeaderByElement.get(el) || null };
+    // Links can sit outside the record's own container; extraction looks there too.
+    const body = rootEl.ownerDocument.body;
+    return field.renderAs === 'link' && rootEl !== body ? locateField(body, key) : null;
+  }
+
   /* Detect whether the record content looks hydrated enough to try extracting.
    * We require at least one visible field probe inside the resolved scope so
    * generic labels elsewhere in the page cannot mark the record as ready. */
@@ -2634,6 +2758,7 @@
   NS.extractors = {
     extractField,
     extractAll,
+    locateField,
     discoverFields,
     isHydrated,
     deepQueryAll,
@@ -3665,9 +3790,6 @@
   const { PANEL_ID } = NS.constants;
   const { byKey } = NS.fieldRegistry;
 
-  // Single source of truth for the toggle button label. Shared between initial
-  // render (buildShell) and the click handler in controller.js so the text
-  // never diverges between code paths.
   const TOGGLE_SHOW = 'Expand';
   const TOGGLE_HIDE = 'Collapse';
   const MOBILE_MAX_WIDTH = 720;
@@ -3776,15 +3898,48 @@
     return result && result.found ? String(result.value || '') : '';
   }
 
+  /* The value on one line of plain text, as the cards show it. */
+  function displayText(meta, result) {
+    const value = renderedValue(result);
+    const badges = value ? badgeItemsFor(meta, result) : [];
+    // Pills may contain commas themselves.
+    if (badges.length) return badges.join('; ');
+    return meta.renderAs === 'number' ? formatNumber(value) : value;
+  }
+
+  /* "in 3 days", "overdue 2 days", … or null for anything but a deadline. */
+  function countdownBadge(meta, value) {
+    const { parseSnDate, daysUntil, countdownTone, countdownLabel } = self.SNCRM.dates;
+    const date = meta.countdown ? parseSnDate(value) : null;
+    if (!date) return null;
+    const days = daysUntil(date);
+    const text = countdownLabel(days);
+    return el('span', {
+      className: `sncrm-badge sncrm-badge-${countdownTone(days)}`,
+      text,
+      attrs: { title: `${meta.label}: ${text}` }
+    });
+  }
+
+  /* A field's name, as a button that leads to the field on the form. */
+  function buildJumpButton() {
+    return el('button', {
+      className: 'sncrm-jump',
+      attrs: { type: 'button', title: 'Go to this field on the form' }
+    });
+  }
+
   function ensureCardNodes(card) {
     let label = card && card._sncrmLabelEl;
     let valueRow = card && card._sncrmValueEl;
     if (label instanceof Element && valueRow instanceof Element) {
       return { label, valueRow };
     }
-    label = el('div', { className: 'sncrm-card-label' });
+    const labelRow = el('div', { className: 'sncrm-card-label' });
+    label = buildJumpButton();
+    labelRow.append(label);
     valueRow = el('div', { className: 'sncrm-card-value' });
-    card.replaceChildren(label, valueRow);
+    card.replaceChildren(labelRow, valueRow);
     card._sncrmLabelEl = label;
     card._sncrmValueEl = valueRow;
     return { label, valueRow };
@@ -3795,6 +3950,7 @@
     const badgeItems = badgeItemsFor(meta, result);
     const { label, valueRow } = ensureCardNodes(card);
     label.textContent = meta.label;
+    card.dataset.sncrmField = meta.key;
     valueRow.className = 'sncrm-card-value' + (value ? '' : ' is-empty');
     valueRow.replaceChildren();
 
@@ -3811,18 +3967,8 @@
     } else if (meta.renderAs === 'date') {
       const text = el('span', { className: 'sncrm-date-text', text: value });
       valueRow.append(text);
-      const parsed = meta.countdown ? self.SNCRM.dates.parseSnDate(value) : null;
-      if (parsed) {
-        const days = self.SNCRM.dates.daysUntil(parsed);
-        const tone = self.SNCRM.dates.countdownTone(days);
-        const labelText = self.SNCRM.dates.countdownLabel(days);
-        const badge = el('span', {
-          className: `sncrm-badge sncrm-badge-${tone}`,
-          text: labelText
-        });
-        badge.setAttribute('title', `${meta.label}: ${labelText}`);
-        valueRow.append(badge);
-      }
+      const badge = countdownBadge(meta, value);
+      if (badge) valueRow.append(badge);
     } else if (meta.renderAs === 'link') {
       const href = normalizeAbsoluteHttpUrl(value);
       const link = el('a', {
@@ -3849,13 +3995,7 @@
   }
 
   function buildCard(meta, result) {
-    const card = el('div', { className: 'sncrm-card' });
-    const label = el('div', { className: 'sncrm-card-label' });
-    const valueRow = el('div', { className: 'sncrm-card-value' });
-    card._sncrmLabelEl = label;
-    card._sncrmValueEl = valueRow;
-    card.append(label, valueRow);
-    return updateCard(card, meta, result);
+    return updateCard(el('div', { className: 'sncrm-card' }), meta, result);
   }
 
   function gridSpanFor(meta, item, columns) {
@@ -3908,7 +4048,7 @@
     return document.getElementById(PANEL_ID);
   }
 
-  function buildShell({ collapsed, onToggle, onRefresh, onConfigure }) {
+  function buildShell({ collapsed, onToggle, onCopy, onRefresh, onConfigure, onJump }) {
     const panel = el('section', {
       attrs: {
         id: PANEL_ID,
@@ -3930,6 +4070,13 @@
     });
     toggleBtn.addEventListener('click', () => onToggle(toggleBtn));
 
+    const copyBtn = el('button', {
+      className: 'sncrm-btn',
+      text: 'Copy',
+      attrs: { type: 'button', title: 'Copy the overview with a link to this record' }
+    });
+    copyBtn.addEventListener('click', onCopy);
+
     const refreshBtn = el('button', {
       className: 'sncrm-btn',
       text: 'Refresh',
@@ -3947,7 +4094,9 @@
     // Order: secondary actions first, primary toggle last so it anchors
     // visually on the right — the highest-traffic control sits closest to
     // the user's pointer.
-    header.append(refreshBtn, configBtn, toggleBtn);
+    const facts = el('div', { className: 'sncrm-facts' });
+    const status = el('div', { className: 'sncrm-status', attrs: { role: 'status' } });
+    header.append(copyBtn, refreshBtn, configBtn, toggleBtn, facts, status);
 
     // `body` owns layout/scroll/chrome. `content` holds the rendered fields.
     // Rendering wipes `content` only — the resize handle (appended to `body`
@@ -3955,9 +4104,79 @@
     // the handle would be lost on the first rerenderValues call.
     const body = el('div', { className: 'sncrm-body' });
     const content = el('div', { className: 'sncrm-body-content' });
+    content.addEventListener('click', (event) => {
+      const key = jumpTargetOf(event);
+      if (key) onJump(key);
+    });
     body.append(content);
     panel.append(header, body);
-    return { panel, body, content, toggleBtn };
+    return { panel, body, content, facts, status, toggleBtn };
+  }
+
+  /* Which field a click asks to go to. The whole card counts, except its links
+   * and buttons, and except the end of a text selection. Long text is there to
+   * be read, so only its label counts. */
+  function jumpTargetOf(event) {
+    const card = event.target.closest('[data-sncrm-field]');
+    if (!card) return null;
+    const { sncrmField } = card.dataset;
+    if (event.target.closest('.sncrm-jump')) return sncrmField;
+    if (event.target.closest('a, button') || !card.classList.contains('sncrm-card')) return null;
+    const selection = window.getSelection();
+    return selection && !selection.isCollapsed && card.contains(selection.anchorNode) ? null : sncrmField;
+  }
+
+  function setCollapsed(shell, collapsed) {
+    const { panel, body, toggleBtn } = shell;
+    // Focus inside a part that disappears would fall back to the page.
+    if (collapsed && body.contains(document.activeElement)) toggleBtn.focus();
+    panel.classList.toggle('is-collapsed', collapsed);
+    toggleBtn.textContent = collapsed ? TOGGLE_SHOW : TOGGLE_HIDE;
+    toggleBtn.setAttribute('aria-expanded', String(!collapsed));
+  }
+
+  /* A short message beside the buttons, also read out by screen readers. */
+  function notify(shell, text) {
+    const { status } = shell;
+    clearTimeout(status._sncrmTimer);
+    status.textContent = text;
+    if (text) status._sncrmTimer = setTimeout(() => { status.textContent = ''; }, 4000);
+  }
+
+  /* Scroll to a field on the form, focus its control and mark it briefly. */
+  function revealField(field) {
+    const { deepQueryAll } = self.SNCRM.extractors;
+    const usable = (node) => !node.disabled && node.type !== 'hidden' && node.tabIndex >= 0;
+    const control = [field, ...deepQueryAll(field, 'input, textarea, select, [contenteditable="true"], [role="combobox"]')]
+      .find((node) => usable(node) && node.matches('input, textarea, select, [contenteditable="true"], [role="combobox"]')) ||
+      deepQueryAll(field, 'button, a[href], [tabindex]').find(usable);
+    // ServiceNow's wrappers often have no box of their own (display: contents).
+    const hasBox = (node) => node && node.getClientRects().length > 0;
+    const box = [field, control].find(hasBox) || field;
+    const calm = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    box.scrollIntoView({ block: 'center', behavior: calm ? 'auto' : 'smooth' });
+    if (control) control.focus({ preventScroll: true });
+    if (typeof box.animate !== 'function') return;
+    // An animation leaves no trace on ServiceNow's elements, and works inside
+    // shadow roots that our stylesheet does not reach.
+    const outline = (alpha) => ({ outline: `3px solid rgba(37, 99, 235, ${alpha})`, outlineOffset: '4px' });
+    box.animate([outline(0.9), outline(0.9), outline(0)], { duration: 1800, easing: 'ease-out' });
+  }
+
+  function renderKeyFacts(shell, keys, results) {
+    shell.facts.replaceChildren(...(keys || []).flatMap((key) => {
+      const meta = byKey[key];
+      const text = meta ? displayText(meta, results[key]) : '';
+      if (!text) return [];
+      const fact = el('span', { className: 'sncrm-fact' });
+      fact.append(
+        el('span', { className: 'sncrm-fact-label', text: meta.label }),
+        el('span', { className: 'sncrm-fact-value', text })
+      );
+      const badge = countdownBadge(meta, text);
+      if (badge) fact.append(badge);
+      return [fact];
+    }));
   }
 
   function renderSkeleton(content, count = 6) {
@@ -4027,6 +4246,8 @@
     let copyBtn = block && block._sncrmCopyBtn;
     if (!(head instanceof Element) || !(body instanceof Element)) {
       head = el('div', { className: 'sncrm-md-label' });
+      head._sncrmLabelTextEl = buildJumpButton();
+      head.append(head._sncrmLabelTextEl);
       body = el('div', { className: 'sncrm-md-body' });
       block.replaceChildren(head, body);
       block._sncrmHeadEl = head;
@@ -4042,16 +4263,11 @@
           title: 'Copy Description'
         }
       });
-      const label = el('span', { className: 'sncrm-md-label-text' });
-      head.classList.add('has-copy');
-      head.append(label, copyBtn);
-      head._sncrmLabelTextEl = label;
+      head.append(copyBtn);
       block._sncrmCopyBtn = copyBtn;
       bindDescriptionCopy(block, copyBtn);
     } else if (!withCopy && copyBtn instanceof Element) {
       copyBtn.remove();
-      head.classList.remove('has-copy');
-      head._sncrmLabelTextEl = null;
       block._sncrmCopyBtn = null;
     }
     return { head, body };
@@ -4061,9 +4277,8 @@
     const autoHeight = !!(opts && opts.autoHeight);
     const { head, body } = ensureMarkdownNodes(block, meta.key === 'description');
     block.className = `sncrm-md sncrm-md-${meta.key}` + (autoHeight ? ' is-auto-height' : '');
-    const labelEl = head._sncrmLabelTextEl;
-    if (labelEl instanceof Element) labelEl.textContent = meta.label;
-    else head.textContent = meta.label;
+    block.dataset.sncrmField = meta.key;
+    head._sncrmLabelTextEl.textContent = meta.label;
     block._sncrmValue = value;
     body.className = 'sncrm-md-body' + (value ? '' : ' is-empty');
     if (value) {
@@ -4075,13 +4290,7 @@
   }
 
   function buildMarkdownBlock(meta, value, opts) {
-    const block = el('section');
-    const head = el('div', { className: 'sncrm-md-label' });
-    const content = el('div', { className: 'sncrm-md-body' });
-    block._sncrmHeadEl = head;
-    block._sncrmBodyEl = content;
-    block.append(head, content);
-    return updateMarkdownBlock(block, meta, value, opts);
+    return updateMarkdownBlock(el('section'), meta, value, opts);
   }
 
   function itemId(item, index) {
@@ -4409,8 +4618,8 @@
   }
 
   NS.ui = {
-    buildShell, renderSkeleton, renderEmpty, renderValues, mountInto, existing, remove, attachResize,
-    TOGGLE_SHOW, TOGGLE_HIDE, effectiveColumnCount
+    buildShell, setCollapsed, notify, renderSkeleton, renderEmpty, renderValues, renderKeyFacts,
+    revealField, displayText, mountInto, existing, remove, attachResize, effectiveColumnCount
   };
 })(typeof self !== 'undefined' ? self : globalThis);
 
@@ -4498,7 +4707,7 @@
   // Longest a stream of page changes may hold back a refresh.
   const REFRESH_MAX_WAIT_MS = 2000;
   const COMPLETION_POLL_MAX_MS = Math.max(HYDRATION_POLL_MS, 5000);
-  const { isSupportedUrl, extractRecordId } = NS.url;
+  const { isSupportedUrl, extractRecordId, recordLink } = NS.url;
   const { whenIdleAfter } = NS.schedule;
   const { fieldLayout } = NS;
   const storage = NS.storage;
@@ -4517,6 +4726,7 @@
   };
   const {
     extractAll,
+    locateField,
     discoverFields = () => ({ discoveries: [], resolvedServiceNowNames: [] }),
     isHydrated,
     resolveActiveRecordScope,
@@ -4538,6 +4748,9 @@
   const APP_ROOT_SELECTOR = '[app-id][macroponent-namespace]';
   const SECTION_HEADER_SELECTOR = 'span.sn-section-header.collapsable';
   const SECTION_EXPANSION_SETTLE_MS = 50;
+  // How long a field in a closed section gets to appear after opening it.
+  const JUMP_RETRY_MS = 100;
+  const JUMP_MAX_TRIES = 15;
   // DOM events reach every content script instance on the page, including one
   // orphaned when the extension was reloaded or updated.
   const TAKEOVER_EVENT = 'sncrm:takeover';
@@ -4628,10 +4841,7 @@
   }
 
   function scopeProbeKeys() {
-    const selected = settings && Array.isArray(settings.selectedFields)
-      ? settings.selectedFields
-      : [];
-    return Array.from(new Set([...selected, ...ACTIVE_SCOPE_PROBE_KEYS]));
+    return Array.from(new Set([...fieldLayout.wantedKeys(settings), ...ACTIVE_SCOPE_PROBE_KEYS]));
   }
 
   function effectiveColumns() {
@@ -4641,16 +4851,13 @@
   }
 
   function selectedDetectedFieldKeys() {
-    const selected = settings && Array.isArray(settings.selectedFields)
-      ? settings.selectedFields
-      : [];
-    return selected.filter((key) => fieldRegistry.isDetectedKey(key));
+    return fieldLayout.wantedKeys(settings).filter((key) => fieldRegistry.isDetectedKey(key));
   }
 
   function applyDiscoveredFields(fields) {
     discoveryFields = Array.isArray(fields) ? fields.slice() : [];
     fieldRegistry.refreshDiscoveredFields(
-      fieldLayout.withSelectedDetected(discoveryFields, settings && settings.selectedFields, fieldRegistry)
+      fieldLayout.withWantedDetected(discoveryFields, settings, fieldRegistry)
     );
   }
 
@@ -4863,7 +5070,9 @@
     resetCompletionPoll();
     flushHeightSave();
     stopRevalidateTimer();
+    clearTimeout(jumpTimer);
     ui.remove();
+    lastResults = null;
     lastResultsKey = '';
     lastResponsiveColumns = null;
     cachedShell = null;
@@ -5015,6 +5224,11 @@
     if (msg.type === MSG.REFRESH) {
       refreshNow();
       sendResponse({ ok: true });
+      return true;
+    }
+    if (msg.type === MSG.TOGGLE_PANEL) {
+      togglePanel();
+      sendResponse({ ok: Boolean(cachedShell) });
       return true;
     }
     return undefined;
@@ -5398,19 +5612,78 @@
   function buildPanel() {
     const shell = ui.buildShell({
       collapsed: settings.defaultCollapsed || window.innerWidth < 720,
-      onToggle: (btn) => {
-        const panel = ui.existing();
-        if (!panel) return;
-        const collapsed = panel.classList.toggle('is-collapsed');
-        btn.textContent = collapsed ? ui.TOGGLE_SHOW : ui.TOGGLE_HIDE;
-        btn.setAttribute('aria-expanded', String(!collapsed));
-      },
+      onToggle: togglePanel,
+      onCopy: copyOverview,
+      onJump: jumpToField,
       onRefresh: refreshNow,
       onConfigure: () => {
         NS.messages.send({ type: MSG.OPEN_OPTIONS });
       }
     });
     return shell;
+  }
+
+  function togglePanel() {
+    if (!cachedShell) return;
+    ui.setCollapsed(cachedShell, !cachedShell.panel.classList.contains('is-collapsed'));
+  }
+
+  async function copyOverview() {
+    // Read the form again, so the copy holds what is on it right now.
+    markExtractorCacheDirty();
+    rerenderValues();
+    const shell = cachedShell;
+    if (!shell || !lastResults) return;
+    const overview = NS.overviewExport.build({
+      link: recordLink(location.href),
+      fields: settings.selectedFields.flatMap((key) => {
+        const meta = fieldRegistry.byKey[key];
+        const text = meta ? ui.displayText(meta, lastResults[key]) : '';
+        if (!text) return [];
+        return [{
+          label: meta.label,
+          text,
+          long: meta.renderAs === 'markdown',
+          href: meta.renderAs === 'link' && /^https?:/i.test(text) ? text : ''
+        }];
+      })
+    });
+    const ok = await NS.clipboard.copyOverview(overview, settings.descriptionCopyFormat).catch(() => false);
+    ui.notify(shell, ok ? 'Overview copied' : 'Couldn’t copy the overview');
+  }
+
+  /* Go to a field on the form: open its section if needed, get the panel out of
+   * the way, scroll there and focus it. The panel only closes once the field
+   * has been found. */
+  function jumpToField(key, tries = 0) {
+    const token = currentRecordId;
+    const shell = cachedShell;
+    if (!shell || !activeScope || isRenderTokenStale(token)) return;
+    markExtractorCacheDirty();
+    refreshExtractorCachesIfNeeded();
+    const target = locateField(activeScope, key);
+    if (target && target.visible) {
+      ui.setCollapsed(shell, true);
+      ui.revealField(target.el);
+      return;
+    }
+    if (tries === 0) openSectionOf(target);
+    if (tries >= JUMP_MAX_TRIES) {
+      ui.notify(shell, `“${fieldRegistry.byKey[key].label}” isn’t on this form`);
+      return;
+    }
+    clearTimeout(jumpTimer);
+    jumpTimer = setTimeout(() => {
+      if (token === currentRecordId) jumpToField(key, tries + 1);
+    }, JUMP_RETRY_MS);
+  }
+
+  /* A closed section either hides its fields or leaves them out of the page.
+   * In the second case there is no telling which section it is. */
+  function openSectionOf(target) {
+    const header = target && target.header;
+    if (!header) NS.sectionExpander.expandAll(activeScope);
+    else if (header.getAttribute('aria-expanded') === 'false') header.click();
   }
 
   /* Persist height changes from the drag handle. The in-memory settings
@@ -5435,6 +5708,8 @@
 
   let cachedShell = null;
   let resizeControl = null;     // present while the panel has a drag handle
+  let jumpTimer = null;
+  let lastResults = null;       // latest extraction, for copying
   let lastResultsKey = '';      // fingerprint of the last rendered payload, used to skip no-op re-renders
   let completionTimer = null;   // polling fallback until all fields populated
   let completionDeadline = 0;
@@ -5691,7 +5966,8 @@
       return { stale: true };
     }
 
-    const results = extractAll(scope, settings.selectedFields);
+    const wantedKeys = fieldLayout.wantedKeys(settings);
+    const results = extractAll(scope, wantedKeys);
     if (isRenderTokenStale(token)) {
       log.debug('discarded extracted values for stale record', {
         token,
@@ -5706,9 +5982,10 @@
      * per-scope key guard inside scheduleDiscoveryScan keeps this cheap. */
     scheduleDiscoveryScan(token, scope);
 
+    lastResults = results;
     const responsiveColumns = effectiveColumns();
-    const key = token + '|' + resultsFingerprint(
-      settings.selectedFields,
+    const key = token + '|' + (settings.collapsedFields || []).join() + '|' + resultsFingerprint(
+      wantedKeys,
       results,
       settings.fieldLayout || [],
       settings.columns,
@@ -5728,6 +6005,7 @@
       descriptionAutoHeight: settings.descriptionAutoHeight,
       layout: settings.fieldLayout
     });
+    ui.renderKeyFacts(cachedShell, settings.collapsedFields, results);
     applyHeightMode(cachedShell.panel);
     if (NS.log.debugEnabled) {
       const summary = Object.fromEntries(
@@ -5747,7 +6025,7 @@
    * records have a few, so each record gets one window. After that the slower
    * revalidate timer and the observers pick up late changes. */
   function maybeScheduleCompletionPoll(results) {
-    const missing = settings.selectedFields.some((key) => !results[key] || !results[key].found);
+    const missing = fieldLayout.wantedKeys(settings).some((key) => !results[key] || !results[key].found);
     if (!missing) {
       resetCompletionPoll();
       return;

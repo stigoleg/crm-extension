@@ -673,8 +673,6 @@ async function run() {
 
     const panelId = 'sncrm-overview-panel';
     window.SNCRM.ui = {
-      TOGGLE_SHOW: 'Expand',
-      TOGGLE_HIDE: 'Collapse',
       buildShell() {
         const panel = window.document.createElement('section');
         panel.id = panelId;
@@ -696,6 +694,7 @@ async function run() {
         if (panel && panel.parentNode) panel.parentNode.removeChild(panel);
       },
       attachResize() {},
+        renderKeyFacts() {},
       renderSkeleton(content) {
         renderSkeletonCalls++;
         content.textContent = 'loading';
@@ -845,8 +844,6 @@ async function run() {
 
     const panelId = 'sncrm-overview-panel';
     window.SNCRM.ui = {
-      TOGGLE_SHOW: 'Expand',
-      TOGGLE_HIDE: 'Collapse',
       buildShell() {
         const panel = window.document.createElement('section');
         panel.id = panelId;
@@ -868,6 +865,7 @@ async function run() {
         if (panel && panel.parentNode) panel.parentNode.removeChild(panel);
       },
       attachResize() {},
+        renderKeyFacts() {},
       renderSkeleton(content) {
         content.textContent = 'loading';
       },
@@ -985,8 +983,6 @@ async function run() {
 
     const panelId = 'sncrm-overview-panel';
     window.SNCRM.ui = {
-      TOGGLE_SHOW: 'Expand',
-      TOGGLE_HIDE: 'Collapse',
       buildShell() {
         const panel = window.document.createElement('section');
         panel.id = panelId;
@@ -1008,6 +1004,7 @@ async function run() {
         if (panel && panel.parentNode) panel.parentNode.removeChild(panel);
       },
       attachResize() {},
+        renderKeyFacts() {},
       renderSkeleton(content) {
         content.textContent = 'loading';
       },
@@ -1131,8 +1128,6 @@ async function run() {
 
     const panelId = 'sncrm-overview-panel';
     window.SNCRM.ui = {
-      TOGGLE_SHOW: 'Expand',
-      TOGGLE_HIDE: 'Collapse',
       buildShell() {
         const panel = window.document.createElement('section');
         panel.id = panelId;
@@ -1154,6 +1149,7 @@ async function run() {
         if (panel && panel.parentNode) panel.parentNode.removeChild(panel);
       },
       attachResize() {},
+        renderKeyFacts() {},
       renderSkeleton(content) {
         content.textContent = 'loading';
       },
@@ -1263,8 +1259,6 @@ async function run() {
         }
       },
       ui: {
-        TOGGLE_SHOW: 'Expand',
-        TOGGLE_HIDE: 'Collapse',
         buildShell() {
           const panel = window.document.createElement('section');
           panel.id = 'sncrm-overview-panel';
@@ -1286,6 +1280,7 @@ async function run() {
           if (panel && panel.parentNode) panel.parentNode.removeChild(panel);
         },
         attachResize() {},
+        renderKeyFacts() {},
         renderSkeleton(content) {
           renderSkeletonCalls++;
           content.textContent = 'loading';
@@ -1408,8 +1403,6 @@ async function run() {
         }
       },
       ui: {
-        TOGGLE_SHOW: 'Expand',
-        TOGGLE_HIDE: 'Collapse',
         buildShell() {
           const panel = window.document.createElement('section');
           panel.id = 'sncrm-overview-panel';
@@ -1431,6 +1424,7 @@ async function run() {
           if (panel && panel.parentNode) panel.parentNode.removeChild(panel);
         },
         attachResize() {},
+        renderKeyFacts() {},
         renderSkeleton(content) {
           content.textContent = 'loading';
         },
@@ -1978,8 +1972,6 @@ async function run() {
         }
       },
       ui: {
-        TOGGLE_SHOW: 'Expand',
-        TOGGLE_HIDE: 'Collapse',
         buildShell() {
           const panel = window.document.createElement('section');
           panel.id = 'sncrm-overview-panel';
@@ -2001,6 +1993,7 @@ async function run() {
           if (panel && panel.parentNode) panel.parentNode.removeChild(panel);
         },
         attachResize() {},
+        renderKeyFacts() {},
         renderSkeleton(content) {
           content.textContent = 'loading';
         },
@@ -2162,8 +2155,6 @@ async function run() {
         }
       },
       ui: {
-        TOGGLE_SHOW: 'Expand',
-        TOGGLE_HIDE: 'Collapse',
         buildShell() {
           const panel = window.document.createElement('section');
           panel.id = 'sncrm-overview-panel';
@@ -2185,6 +2176,7 @@ async function run() {
           if (panel && panel.parentNode) panel.parentNode.removeChild(panel);
         },
         attachResize() {},
+        renderKeyFacts() {},
         renderSkeleton(content) {
           content.textContent = 'loading';
         },
@@ -2315,8 +2307,6 @@ async function run() {
         }
       },
       ui: {
-        TOGGLE_SHOW: 'Expand',
-        TOGGLE_HIDE: 'Collapse',
         buildShell() {
           const panel = window.document.createElement('section');
           panel.id = panelId;
@@ -2338,6 +2328,7 @@ async function run() {
           if (panel && panel.parentNode) panel.parentNode.removeChild(panel);
         },
         attachResize() {},
+        renderKeyFacts() {},
         renderSkeleton(content) {
           renderSkeletonCalls++;
           content.textContent = 'loading';
@@ -2600,8 +2591,6 @@ function installControllerEnv(window, initialSettings, opts) {
       clear() { calls.clear++; }
     },
     ui: {
-      TOGGLE_SHOW: 'Expand',
-      TOGGLE_HIDE: 'Collapse',
       buildShell() {
         const panel = window.document.createElement('section');
         panel.id = panelId;
@@ -2615,6 +2604,7 @@ function installControllerEnv(window, initialSettings, opts) {
       existing() { return window.document.getElementById(panelId); },
       remove() { const p = window.document.getElementById(panelId); if (p && p.parentNode) p.parentNode.removeChild(p); },
       attachResize() {},
+        renderKeyFacts() {},
       renderSkeleton(content) { content.textContent = 'loading'; },
       renderEmpty(content, message) { content.textContent = message; },
       renderValues(content) { content.textContent = 'values'; }

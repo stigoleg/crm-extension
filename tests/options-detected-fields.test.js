@@ -45,41 +45,17 @@ function loadScript(window, relPath) {
   window.eval(sourceOf(relPath));
 }
 
+/* The real settings page, with its scripts left out so each test can load them
+ * around its own stubs. */
 function makeDom() {
-  const dom = new JSDOM(`
-    <!doctype html>
-    <html>
-      <body>
-        <input type="checkbox" id="enabled">
-        <input type="checkbox" id="startExpanded">
-        <input type="checkbox" id="autoExpandSections">
-        <input type="checkbox" id="panelFullHeight">
-        <input type="checkbox" id="descriptionAutoHeight">
-        <input type="checkbox" id="enhanceOriginalDescription">
-        <input type="checkbox" id="largeOriginalDescription">
-        <select id="descriptionCopyFormat"><option value="markdown">Raw markdown</option><option value="rich">Rich text (HTML)</option></select>
-        <input type="checkbox" id="debug">
-        <section id="detectedFieldsCard" hidden><div id="detectedFields"></div></section>
-        <div id="layoutGrid"></div>
-        <div id="columnsSegment">
-          <button type="button" data-cols="2">2</button>
-          <button type="button" data-cols="3">3</button>
-          <button type="button" data-cols="4">4</button>
-        </div>
-        <button type="button" id="addEmptyCell"></button>
-        <div id="saveIndicator"></div>
-        <button type="button" id="selectAll"></button>
-        <button type="button" id="selectNone"></button>
-        <button type="button" id="resetDefaults"></button>
-        <section id="fields"></section>
-      </body>
-    </html>
-  `, {
+  const html = fs.readFileSync(path.join(__dirname, '..', 'src', 'options', 'options.html'), 'utf8');
+  const dom = new JSDOM(html.replace(/<script[^>]*><\/script>/g, ''), {
     runScripts: 'outside-only',
     url: 'https://extension-settings.local/'
   });
   const { window } = dom;
   window.self = window;
+  window.chrome = { commands: { async getAll() { return []; } } };
   if (!window.CSS) window.CSS = {};
   if (!window.CSS.escape) {
     window.CSS.escape = (value) => String(value).replace(/["\\]/g, '\\$&');
@@ -105,6 +81,7 @@ async function run() {
       descriptionAutoHeight: true,
       enhanceOriginalDescription: false,
       largeOriginalDescription: false,
+      collapsedFields: [],
       fieldLayout: [{ type: 'field', key: 'account', span: 1 }],
       selectedFields: ['account']
     };
@@ -154,6 +131,7 @@ async function run() {
       descriptionAutoHeight: true,
       enhanceOriginalDescription: false,
       largeOriginalDescription: false,
+      collapsedFields: [],
       fieldLayout: [{ type: 'field', key: 'account', span: 1 }],
       selectedFields: ['account']
     };
@@ -236,6 +214,7 @@ async function run() {
       descriptionAutoHeight: true,
       enhanceOriginalDescription: false,
       largeOriginalDescription: false,
+      collapsedFields: [],
       fieldLayout: [{ type: 'field', key: 'account', span: 1 }],
       selectedFields: ['account']
     };
@@ -301,6 +280,7 @@ async function run() {
       descriptionAutoHeight: true,
       enhanceOriginalDescription: false,
       largeOriginalDescription: false,
+      collapsedFields: [],
       fieldLayout: [{ type: 'field', key: 'account', span: 1 }],
       selectedFields: ['account']
     };
@@ -383,6 +363,7 @@ async function run() {
       descriptionAutoHeight: true,
       enhanceOriginalDescription: false,
       largeOriginalDescription: false,
+      collapsedFields: [],
       fieldLayout: [
         { type: 'field', key: 'account', span: 1 },
         { type: 'field', key: 'detected:internal_due_date', span: 1 }

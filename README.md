@@ -29,12 +29,21 @@ add one, for example `https://crm.example.com`:
 
 ## Usage
 
-- Navigate to any opportunity record under the supported URL prefix. The
-  Overview panel appears near the top of the record content.
-- Click **Configure** in the panel header — or use **Open settings** from the
-  popup — to choose which fields are shown.
-- The popup shows whether the current tab is supported and exposes quick
-  toggles. Full settings are always available via **Open settings**.
+Open any opportunity. The Overview panel appears at the top of the page.
+
+- **Expand / Collapse**, or `Alt+Shift+O` (`⌥⇧O` on a Mac). Change the shortcut
+  at `chrome://extensions/shortcuts`.
+- **Key facts:** while collapsed, the panel shows up to four values beside its
+  buttons, such as Stage and Due Date. Choose them in the settings. They are
+  hidden on windows narrower than 1200 px.
+- **Go to a field:** click a card to close the panel and focus that field on the
+  form. Its section is opened if needed. For long text, click the label. With
+  the keyboard, press Enter on the label.
+- **Copy:** copies all filled-in fields in your order, with a link to the
+  record. The settings decide between Markdown and rich text.
+- **Refresh:** reads the form again.
+- **Configure:** opens the settings, where you choose and arrange the fields.
+  The extension's popup has the most common switches.
 
 ## Default fields
 
@@ -71,7 +80,8 @@ picked up without reloading the record.
 
 ```
 src/
-  shared/        URL rule, settings, field layout, Markdown, dates, clipboard
+  shared/        URL rule, settings, field layout, Markdown, dates, clipboard,
+                 overview export
   background/    service worker: badge, settings link, late injection
   content/       controller state machine, navigation tracker,
                  field registry, DOM extractors, UI, styles

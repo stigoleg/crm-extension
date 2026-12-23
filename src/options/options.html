@@ -33,6 +33,11 @@
     .row-setting { align-items: flex-start; gap: 12px; padding: 8px 0; }
     .row-setting input[type="checkbox"] { margin-top: 2px; }
     .row-body { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+    .key-facts { border: 0; margin: 0; padding: 8px 0 8px 34px; }
+    .key-facts legend { padding: 0; }
+    .key-facts .inline { gap: 8px; }
+    .key-facts select { flex: 1 1 140px; }
+    .key-facts select,
     .row-setting select {
       margin-top: 4px;
       max-width: 260px;
@@ -320,6 +325,15 @@
           <span class="row-help">Make the extension panel fill the page height. Turn this off if you want to drag the panel’s bottom edge to resize it.</span>
         </span>
       </label>
+      <fieldset class="row-body key-facts" id="keyFacts" aria-describedby="keyFactsHelp">
+        <legend class="row-title">Key facts while collapsed</legend>
+        <span class="row-help" id="keyFactsHelp">Shown beside the panel’s buttons on wide windows. Choose up to four fields, or none.</span>
+        <div class="inline" id="keyFactPickers"></div>
+      </fieldset>
+      <div class="row-body key-facts">
+        <span class="row-title">Keyboard shortcut</span>
+        <span class="row-help">Expand or collapse the panel with <kbd id="shortcut">Alt+Shift+O</kbd>. Change it at <code>chrome://extensions/shortcuts</code>.</span>
+      </div>
     </section>
 
     <section class="card">
@@ -353,8 +367,8 @@
       </label>
       <label class="row row-setting">
         <span class="row-body">
-          <span class="row-title">Copy Description content format</span>
-          <span class="row-help">Used by the copy button on the native Description field and the panel’s Description card.</span>
+          <span class="row-title">Copy format</span>
+          <span class="row-help">Used when copying the whole overview, and by the copy buttons on the Description.</span>
           <select id="descriptionCopyFormat">
             <option value="markdown">Raw markdown</option>
             <option value="rich">Rich text (HTML)</option>

@@ -1,5 +1,6 @@
 /* Minimal service worker.
  *   - Shows action badge per tab: "ON" on supported tabs, "" otherwise.
+ *   - Passes the keyboard shortcut on to the page.
  *   - Relays OPEN_OPTIONS requests (content script cannot open options directly).
  *   - Answers GET_STATUS for the popup by checking the active tab URL, so the
  *     popup works even when the content script has not yet loaded.
@@ -171,6 +172,12 @@ async function injectIntoOpenTabs() {
 
 chrome.runtime.onInstalled.addListener(() => {
   injectIntoOpenTabs().catch((e) => swLog.warn('could not update open tabs', e));
+});
+
+/* The page may have no panel, which is not an error. */
+chrome.commands.onCommand.addListener((command, tab) => {
+  if (command !== 'toggle-panel' || !tab) return;
+  chrome.tabs.sendMessage(tab.id, { type: MSG.TOGGLE_PANEL }).catch(() => {});
 });
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {

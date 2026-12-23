@@ -72,3 +72,19 @@ test('popup asks for a reload when the page has no content script', async () => 
   assert.match(page.byId('hint').textContent, /reload/i);
   page.close();
 });
+
+test('key facts follow a detected field to its permanent key', async () => {
+  const page = openOptions({
+    settings: { fieldLayout: layout('account'), collapsedFields: ['detected:tcv', 'stage'] }
+  });
+  await page.tick(1000);
+  assert.deepEqual(page.setting('collapsedFields'), ['tcv', 'stage']);
+  page.close();
+});
+
+test('the settings page shows the shortcut Chrome really uses', async () => {
+  const page = openOptions();
+  await page.tick(50);
+  assert.equal(page.byId('shortcut').textContent, 'Alt+Shift+P');
+  page.close();
+});

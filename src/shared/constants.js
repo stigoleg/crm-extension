@@ -24,6 +24,7 @@
     MSG: {
       GET_STATUS: 'sncrm/get-status',
       REFRESH: 'sncrm/refresh',
+      TOGGLE_PANEL: 'sncrm/toggle-panel',
       OPEN_OPTIONS: 'sncrm/open-options'
     }
   });

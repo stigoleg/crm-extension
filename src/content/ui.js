@@ -5,9 +5,6 @@
   const { PANEL_ID } = NS.constants;
   const { byKey } = NS.fieldRegistry;
 
-  // Single source of truth for the toggle button label. Shared between initial
-  // render (buildShell) and the click handler in controller.js so the text
-  // never diverges between code paths.
   const TOGGLE_SHOW = 'Expand';
   const TOGGLE_HIDE = 'Collapse';
   const MOBILE_MAX_WIDTH = 720;
@@ -116,15 +113,48 @@
     return result && result.found ? String(result.value || '') : '';
   }
 
+  /* The value on one line of plain text, as the cards show it. */
+  function displayText(meta, result) {
+    const value = renderedValue(result);
+    const badges = value ? badgeItemsFor(meta, result) : [];
+    // Pills may contain commas themselves.
+    if (badges.length) return badges.join('; ');
+    return meta.renderAs === 'number' ? formatNumber(value) : value;
+  }
+
+  /* "in 3 days", "overdue 2 days", … or null for anything but a deadline. */
+  function countdownBadge(meta, value) {
+    const { parseSnDate, daysUntil, countdownTone, countdownLabel } = self.SNCRM.dates;
+    const date = meta.countdown ? parseSnDate(value) : null;
+    if (!date) return null;
+    const days = daysUntil(date);
+    const text = countdownLabel(days);
+    return el('span', {
+      className: `sncrm-badge sncrm-badge-${countdownTone(days)}`,
+      text,
+      attrs: { title: `${meta.label}: ${text}` }
+    });
+  }
+
+  /* A field's name, as a button that leads to the field on the form. */
+  function buildJumpButton() {
+    return el('button', {
+      className: 'sncrm-jump',
+      attrs: { type: 'button', title: 'Go to this field on the form' }
+    });
+  }
+
   function ensureCardNodes(card) {
     let label = card && card._sncrmLabelEl;
     let valueRow = card && card._sncrmValueEl;
     if (label instanceof Element && valueRow instanceof Element) {
       return { label, valueRow };
     }
-    label = el('div', { className: 'sncrm-card-label' });
+    const labelRow = el('div', { className: 'sncrm-card-label' });
+    label = buildJumpButton();
+    labelRow.append(label);
     valueRow = el('div', { className: 'sncrm-card-value' });
-    card.replaceChildren(label, valueRow);
+    card.replaceChildren(labelRow, valueRow);
     card._sncrmLabelEl = label;
     card._sncrmValueEl = valueRow;
     return { label, valueRow };
@@ -135,6 +165,7 @@
     const badgeItems = badgeItemsFor(meta, result);
     const { label, valueRow } = ensureCardNodes(card);
     label.textContent = meta.label;
+    card.dataset.sncrmField = meta.key;
     valueRow.className = 'sncrm-card-value' + (value ? '' : ' is-empty');
     valueRow.replaceChildren();
 
@@ -151,18 +182,8 @@
     } else if (meta.renderAs === 'date') {
       const text = el('span', { className: 'sncrm-date-text', text: value });
       valueRow.append(text);
-      const parsed = meta.countdown ? self.SNCRM.dates.parseSnDate(value) : null;
-      if (parsed) {
-        const days = self.SNCRM.dates.daysUntil(parsed);
-        const tone = self.SNCRM.dates.countdownTone(days);
-        const labelText = self.SNCRM.dates.countdownLabel(days);
-        const badge = el('span', {
-          className: `sncrm-badge sncrm-badge-${tone}`,
-          text: labelText
-        });
-        badge.setAttribute('title', `${meta.label}: ${labelText}`);
-        valueRow.append(badge);
-      }
+      const badge = countdownBadge(meta, value);
+      if (badge) valueRow.append(badge);
     } else if (meta.renderAs === 'link') {
       const href = normalizeAbsoluteHttpUrl(value);
       const link = el('a', {
@@ -189,13 +210,7 @@
   }
 
   function buildCard(meta, result) {
-    const card = el('div', { className: 'sncrm-card' });
-    const label = el('div', { className: 'sncrm-card-label' });
-    const valueRow = el('div', { className: 'sncrm-card-value' });
-    card._sncrmLabelEl = label;
-    card._sncrmValueEl = valueRow;
-    card.append(label, valueRow);
-    return updateCard(card, meta, result);
+    return updateCard(el('div', { className: 'sncrm-card' }), meta, result);
   }
 
   function gridSpanFor(meta, item, columns) {
@@ -248,7 +263,7 @@
     return document.getElementById(PANEL_ID);
   }
 
-  function buildShell({ collapsed, onToggle, onRefresh, onConfigure }) {
+  function buildShell({ collapsed, onToggle, onCopy, onRefresh, onConfigure, onJump }) {
     const panel = el('section', {
       attrs: {
         id: PANEL_ID,
@@ -270,6 +285,13 @@
     });
     toggleBtn.addEventListener('click', () => onToggle(toggleBtn));
 
+    const copyBtn = el('button', {
+      className: 'sncrm-btn',
+      text: 'Copy',
+      attrs: { type: 'button', title: 'Copy the overview with a link to this record' }
+    });
+    copyBtn.addEventListener('click', onCopy);
+
     const refreshBtn = el('button', {
       className: 'sncrm-btn',
       text: 'Refresh',
@@ -287,7 +309,9 @@
     // Order: secondary actions first, primary toggle last so it anchors
     // visually on the right — the highest-traffic control sits closest to
     // the user's pointer.
-    header.append(refreshBtn, configBtn, toggleBtn);
+    const facts = el('div', { className: 'sncrm-facts' });
+    const status = el('div', { className: 'sncrm-status', attrs: { role: 'status' } });
+    header.append(copyBtn, refreshBtn, configBtn, toggleBtn, facts, status);
 
     // `body` owns layout/scroll/chrome. `content` holds the rendered fields.
     // Rendering wipes `content` only — the resize handle (appended to `body`
@@ -295,9 +319,79 @@
     // the handle would be lost on the first rerenderValues call.
     const body = el('div', { className: 'sncrm-body' });
     const content = el('div', { className: 'sncrm-body-content' });
+    content.addEventListener('click', (event) => {
+      const key = jumpTargetOf(event);
+      if (key) onJump(key);
+    });
     body.append(content);
     panel.append(header, body);
-    return { panel, body, content, toggleBtn };
+    return { panel, body, content, facts, status, toggleBtn };
+  }
+
+  /* Which field a click asks to go to. The whole card counts, except its links
+   * and buttons, and except the end of a text selection. Long text is there to
+   * be read, so only its label counts. */
+  function jumpTargetOf(event) {
+    const card = event.target.closest('[data-sncrm-field]');
+    if (!card) return null;
+    const { sncrmField } = card.dataset;
+    if (event.target.closest('.sncrm-jump')) return sncrmField;
+    if (event.target.closest('a, button') || !card.classList.contains('sncrm-card')) return null;
+    const selection = window.getSelection();
+    return selection && !selection.isCollapsed && card.contains(selection.anchorNode) ? null : sncrmField;
+  }
+
+  function setCollapsed(shell, collapsed) {
+    const { panel, body, toggleBtn } = shell;
+    // Focus inside a part that disappears would fall back to the page.
+    if (collapsed && body.contains(document.activeElement)) toggleBtn.focus();
+    panel.classList.toggle('is-collapsed', collapsed);
+    toggleBtn.textContent = collapsed ? TOGGLE_SHOW : TOGGLE_HIDE;
+    toggleBtn.setAttribute('aria-expanded', String(!collapsed));
+  }
+
+  /* A short message beside the buttons, also read out by screen readers. */
+  function notify(shell, text) {
+    const { status } = shell;
+    clearTimeout(status._sncrmTimer);
+    status.textContent = text;
+    if (text) status._sncrmTimer = setTimeout(() => { status.textContent = ''; }, 4000);
+  }
+
+  /* Scroll to a field on the form, focus its control and mark it briefly. */
+  function revealField(field) {
+    const { deepQueryAll } = self.SNCRM.extractors;
+    const usable = (node) => !node.disabled && node.type !== 'hidden' && node.tabIndex >= 0;
+    const control = [field, ...deepQueryAll(field, 'input, textarea, select, [contenteditable="true"], [role="combobox"]')]
+      .find((node) => usable(node) && node.matches('input, textarea, select, [contenteditable="true"], [role="combobox"]')) ||
+      deepQueryAll(field, 'button, a[href], [tabindex]').find(usable);
+    // ServiceNow's wrappers often have no box of their own (display: contents).
+    const hasBox = (node) => node && node.getClientRects().length > 0;
+    const box = [field, control].find(hasBox) || field;
+    const calm = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    box.scrollIntoView({ block: 'center', behavior: calm ? 'auto' : 'smooth' });
+    if (control) control.focus({ preventScroll: true });
+    if (typeof box.animate !== 'function') return;
+    // An animation leaves no trace on ServiceNow's elements, and works inside
+    // shadow roots that our stylesheet does not reach.
+    const outline = (alpha) => ({ outline: `3px solid rgba(37, 99, 235, ${alpha})`, outlineOffset: '4px' });
+    box.animate([outline(0.9), outline(0.9), outline(0)], { duration: 1800, easing: 'ease-out' });
+  }
+
+  function renderKeyFacts(shell, keys, results) {
+    shell.facts.replaceChildren(...(keys || []).flatMap((key) => {
+      const meta = byKey[key];
+      const text = meta ? displayText(meta, results[key]) : '';
+      if (!text) return [];
+      const fact = el('span', { className: 'sncrm-fact' });
+      fact.append(
+        el('span', { className: 'sncrm-fact-label', text: meta.label }),
+        el('span', { className: 'sncrm-fact-value', text })
+      );
+      const badge = countdownBadge(meta, text);
+      if (badge) fact.append(badge);
+      return [fact];
+    }));
   }
 
   function renderSkeleton(content, count = 6) {
@@ -367,6 +461,8 @@
     let copyBtn = block && block._sncrmCopyBtn;
     if (!(head instanceof Element) || !(body instanceof Element)) {
       head = el('div', { className: 'sncrm-md-label' });
+      head._sncrmLabelTextEl = buildJumpButton();
+      head.append(head._sncrmLabelTextEl);
       body = el('div', { className: 'sncrm-md-body' });
       block.replaceChildren(head, body);
       block._sncrmHeadEl = head;
@@ -382,16 +478,11 @@
           title: 'Copy Description'
         }
       });
-      const label = el('span', { className: 'sncrm-md-label-text' });
-      head.classList.add('has-copy');
-      head.append(label, copyBtn);
-      head._sncrmLabelTextEl = label;
+      head.append(copyBtn);
       block._sncrmCopyBtn = copyBtn;
       bindDescriptionCopy(block, copyBtn);
     } else if (!withCopy && copyBtn instanceof Element) {
       copyBtn.remove();
-      head.classList.remove('has-copy');
-      head._sncrmLabelTextEl = null;
       block._sncrmCopyBtn = null;
     }
     return { head, body };
@@ -401,9 +492,8 @@
     const autoHeight = !!(opts && opts.autoHeight);
     const { head, body } = ensureMarkdownNodes(block, meta.key === 'description');
     block.className = `sncrm-md sncrm-md-${meta.key}` + (autoHeight ? ' is-auto-height' : '');
-    const labelEl = head._sncrmLabelTextEl;
-    if (labelEl instanceof Element) labelEl.textContent = meta.label;
-    else head.textContent = meta.label;
+    block.dataset.sncrmField = meta.key;
+    head._sncrmLabelTextEl.textContent = meta.label;
     block._sncrmValue = value;
     body.className = 'sncrm-md-body' + (value ? '' : ' is-empty');
     if (value) {
@@ -415,13 +505,7 @@
   }
 
   function buildMarkdownBlock(meta, value, opts) {
-    const block = el('section');
-    const head = el('div', { className: 'sncrm-md-label' });
-    const content = el('div', { className: 'sncrm-md-body' });
-    block._sncrmHeadEl = head;
-    block._sncrmBodyEl = content;
-    block.append(head, content);
-    return updateMarkdownBlock(block, meta, value, opts);
+    return updateMarkdownBlock(el('section'), meta, value, opts);
   }
 
   function itemId(item, index) {
@@ -749,7 +833,7 @@
   }
 
   NS.ui = {
-    buildShell, renderSkeleton, renderEmpty, renderValues, mountInto, existing, remove, attachResize,
-    TOGGLE_SHOW, TOGGLE_HIDE, effectiveColumnCount
+    buildShell, setCollapsed, notify, renderSkeleton, renderEmpty, renderValues, renderKeyFacts,
+    revealField, displayText, mountInto, existing, remove, attachResize, effectiveColumnCount
   };
 })(typeof self !== 'undefined' ? self : globalThis);

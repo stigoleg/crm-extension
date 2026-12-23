@@ -61,6 +61,7 @@ function makeChrome(overrides = {}) {
   const tabsOnRemoved = createEvent();
   const runtimeOnInstalled = createEvent();
   const runtimeOnMessage = createEvent();
+  const commandsOnCommand = createEvent();
 
   const chrome = {
     action: {
@@ -84,6 +85,7 @@ function makeChrome(overrides = {}) {
         if (cb) cb();
       }
     },
+    commands: { onCommand: commandsOnCommand },
     runtime: {
       onInstalled: runtimeOnInstalled,
       onMessage: runtimeOnMessage,
@@ -115,7 +117,8 @@ function makeChrome(overrides = {}) {
       tabsOnActivated,
       tabsOnRemoved,
       runtimeOnInstalled,
-      runtimeOnMessage
+      runtimeOnMessage,
+      commandsOnCommand
     }
   };
 }
@@ -130,7 +133,8 @@ function loadServiceWorker(chrome) {
         constants: {
           MSG: {
             GET_STATUS: 'sncrm/get-status',
-            OPEN_OPTIONS: 'sncrm/open-options'
+            OPEN_OPTIONS: 'sncrm/open-options',
+            TOGGLE_PANEL: 'sncrm/toggle-panel'
           }
         },
         url: {
@@ -289,6 +293,33 @@ async function run() {
     listener(4, { status: 'loading' }, { id: 4, status: 'loading' });
 
     assertEqual(JSON.stringify(badges), JSON.stringify(['ON', '']), 'expected the badge to follow the tab');
+  });
+
+  test('the keyboard shortcut reaches the active tab, and a tab without a panel is no error', async () => {
+    const sent = [];
+    const { chrome, events } = makeChrome({
+      tabs: {
+        async sendMessage(tabId, message) {
+          sent.push([tabId, message.type]);
+          throw new Error('Could not establish connection');
+        }
+      }
+    });
+    const unhandled = [];
+    const onUnhandled = (error) => unhandled.push(error);
+    process.on('unhandledRejection', onUnhandled);
+
+    loadServiceWorker(chrome);
+    const [listener] = events.commandsOnCommand.listeners;
+    listener('toggle-panel', { id: 12 });
+    listener('something-else', { id: 12 });
+    listener('toggle-panel', undefined);
+    await flush();
+    await flush();
+    process.off('unhandledRejection', onUnhandled);
+
+    assertEqual(JSON.stringify(sent), JSON.stringify([[12, 'sncrm/toggle-panel']]), 'expected one toggle message');
+    assertEqual(unhandled.length, 0, 'expected the missing panel to be ignored');
   });
 
   test('installing or updating injects into opportunity tabs that are already open', async () => {

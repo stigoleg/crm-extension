@@ -191,6 +191,7 @@
       byDataFieldName: new Map(),
       byDataName: new Map(),
       sectionByElement: new WeakMap(),
+      sectionHeaderByElement: new WeakMap(),
       ariaLabelsByFieldKey: new Map(),
       ariaRefsById: new Map(),
       labelsByForId: new Map(),
@@ -202,14 +203,17 @@
     };
 
     let currentSection = '';
+    let currentHeader = null;
     for (const el of deepTraversalFor(rootEl)) {
       if (!(el instanceof Element)) continue;
 
       if (matchesSelector(el, SECTION_HEADER_SELECTOR)) {
         const sectionName = normalizeText(textOf(el));
         if (sectionName) currentSection = sectionName;
-      } else if (currentSection) {
-        context.sectionByElement.set(el, currentSection);
+        currentHeader = el;
+      } else {
+        if (currentSection) context.sectionByElement.set(el, currentSection);
+        if (currentHeader) context.sectionHeaderByElement.set(el, currentHeader);
       }
 
       const name = el.getAttribute('name');
@@ -970,6 +974,8 @@
    * rendered text is empty. */
   function readComponentValue(el) {
     if (!el || !isVisible(el)) return '';
+    // The text inside a plain control is its initial value, not the current one.
+    if (/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) return readValueFrom(el);
     const badges = badgeItemsFrom(el);
     if (badges.length) return badgeHit(badges);
     const text = textOf(el);
@@ -1046,6 +1052,37 @@
     return out;
   }
 
+  /* Find the field itself on the form, whether or not it has a value. Uses the
+   * same index and order of trust as extraction. Returns
+   *   { el, visible, header }  — `header` is the section heading above it —
+   * or null when the form does not contain the field. */
+  function locateField(rootEl, key) {
+    const field = byKey[key];
+    const context = field && extractionContextFor(rootEl);
+    if (!context) return null;
+    const found = [];
+    const add = (map, name) => { if (name) found.push(...(map.get(name) || [])); };
+    for (const name of [field.key, field.hint]) {
+      add(context.byName, name);
+      add(context.byDataField, name);
+      add(context.byDataFieldName, name);
+      add(context.byDataName, name);
+    }
+    for (const label of context.ariaLabelsByFieldKey.get(key) || []) add(context.ariaRefsById, label.id);
+    for (const label of context.labelsForByFieldKey.get(key) || []) add(context.elementsById, label.getAttribute('for'));
+    for (const dt of context.dtsByFieldKey.get(key) || []) found.push(dt.nextElementSibling || dt);
+    for (const map of [context.labelTextByFieldKey, context.linkLabelByFieldKey]) {
+      for (const label of map.get(key) || []) found.push(label.nextElementSibling || label);
+    }
+
+    const visible = found.find(isVisible);
+    const el = visible || found[0];
+    if (el) return { el, visible: Boolean(visible), header: context.sectionHeaderByElement.get(el) || null };
+    // Links can sit outside the record's own container; extraction looks there too.
+    const body = rootEl.ownerDocument.body;
+    return field.renderAs === 'link' && rootEl !== body ? locateField(body, key) : null;
+  }
+
   /* Detect whether the record content looks hydrated enough to try extracting.
    * We require at least one visible field probe inside the resolved scope so
    * generic labels elsewhere in the page cannot mark the record as ready. */
@@ -1057,6 +1094,7 @@
   NS.extractors = {
     extractField,
     extractAll,
+    locateField,
     discoverFields,
     isHydrated,
     deepQueryAll,

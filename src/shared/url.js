@@ -27,5 +27,12 @@
     return seg || null;
   }
 
-  NS.url = { isSupportedUrl, extractRecordId };
+  /* A link to the record itself, without the tab, filters or tracking that the
+   * current address may carry. */
+  function recordLink(url) {
+    const id = isSupportedUrl(url) ? extractRecordId(url) : null;
+    return id ? parse(url).origin + SUPPORTED_PATH_PREFIX + id : '';
+  }
+
+  NS.url = { isSupportedUrl, extractRecordId, recordLink };
 })(typeof self !== 'undefined' ? self : globalThis);

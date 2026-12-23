@@ -759,8 +759,6 @@ async function run() {
         }
       },
       ui: {
-        TOGGLE_SHOW: 'Expand',
-        TOGGLE_HIDE: 'Collapse',
         effectiveColumnCount(columns) {
           return columns || 2;
         },
@@ -785,6 +783,7 @@ async function run() {
           if (panel && panel.parentNode) panel.parentNode.removeChild(panel);
         },
         attachResize() {},
+        renderKeyFacts() {},
         renderSkeleton(content) {
           content.textContent = 'loading';
         },
