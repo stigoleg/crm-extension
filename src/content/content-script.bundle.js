@@ -4192,6 +4192,97 @@
   NS.originalDescriptionEnhancer = { apply, clear };
 })(typeof self !== 'undefined' ? self : globalThis);
 
+/* src/content/top-bar.js */
+/* How much of ServiceNow's top bar is free beside the panel's buttons.
+ *
+ * The bar is ServiceNow's, and its layout depends on the window, the user's
+ * menus and the version. So nothing is assumed about it: we look at what is
+ * actually drawn there. */
+(function (root) {
+  'use strict';
+  const NS = (root.SNCRM = root.SNCRM || {});
+
+  const CONTROLS = 'input, textarea, select, button, a[href], img, svg, canvas, [contenteditable="true"], ' +
+    '[role="button"], [role="combobox"], [role="searchbox"], [role="textbox"]';
+
+  // Fully transparent is `rgba(…, 0)` or `color(… / 0)`; plain `rgb(0, 0, 0)` is black.
+  const isVisibleColour = (colour) => Boolean(colour) && !/^rgba\(.*, 0\)$|\/ 0\)$/.test(colour);
+  const isEmpty = (box) => box.right <= box.left || box.bottom <= box.top;
+  const overlap = (a, b) => ({
+    left: Math.max(a.left, b.left),
+    right: Math.min(a.right, b.right),
+    top: Math.max(a.top, b.top),
+    bottom: Math.min(a.bottom, b.bottom)
+  });
+
+  /* What is drawn inside an element: its shadow root if it has one, and for a
+   * slot the nodes that were put into it. */
+  function drawnChildren(el) {
+    if (el.shadowRoot) return el.shadowRoot.childNodes;
+    const slotted = el.localName === 'slot' ? el.assignedNodes() : [];
+    return slotted.length ? slotted : el.childNodes;
+  }
+
+  /* Whether an element's own box can be seen against what is behind it. Lines
+   * above and below do not count: they usually belong to the bar itself. */
+  function isDrawn(style, behind) {
+    return style.backgroundImage !== 'none' ||
+      style.boxShadow !== 'none' ||
+      (isVisibleColour(style.backgroundColor) && style.backgroundColor !== behind) ||
+      ['Left', 'Right'].some((side) => (
+        parseFloat(style[`border${side}Width`]) > 0 && isVisibleColour(style[`border${side}Color`])
+      ));
+  }
+
+  /* The free width from `start` rightwards between `top` and `bottom`, and the
+   * element that ends it (null at the edge of the window). */
+  function freeWidth({ start, top, bottom, ignore }) {
+    let edge = document.documentElement.clientWidth || window.innerWidth;
+    let endsAt = null;
+
+    const block = (box, el) => {
+      if (isEmpty(box) || box.left >= edge) return;
+      edge = box.left;
+      endsAt = el;
+    };
+
+    /* `area` is the part of the free space the element can draw in. */
+    const visit = (node, area, behind) => {
+      if (node.nodeType === Node.TEXT_NODE) {
+        if (!node.data.trim()) return;
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        block(overlap(range.getBoundingClientRect(), area), node.parentElement);
+        return;
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE || node === ignore) return;
+      const box = node.getBoundingClientRect();
+      const hasBox = !isEmpty(box);
+      // Most of the page is below the bar, and is left out here as a whole.
+      if (hasBox && (box.bottom <= top || box.top >= bottom || box.left >= edge)) return;
+      const style = getComputedStyle(node);
+      if (style.display === 'none' || style.opacity === '0') return;
+
+      const visible = style.visibility === 'visible';
+      // A box that starts further left holds the free space rather than ending
+      // it, unless it is a control.
+      if (hasBox && visible && (node.matches(CONTROLS) || (box.left >= start && isDrawn(style, behind)))) {
+        block(overlap(box, area), node);
+      }
+      let inside = style.position === 'fixed' ? { left: start, right: Infinity, top, bottom } : area;
+      if (style.overflowX !== 'visible' && style.display !== 'contents') inside = overlap(inside, box);
+      if (isEmpty(inside)) return;
+      const colour = visible && isVisibleColour(style.backgroundColor) ? style.backgroundColor : behind;
+      for (const child of drawnChildren(node)) visit(child, inside, colour);
+    };
+
+    visit(document.body, { left: start, right: Infinity, top, bottom }, '');
+    return { width: Math.max(0, edge - start), endsAt };
+  }
+
+  NS.topBar = { freeWidth };
+})(typeof self !== 'undefined' ? self : globalThis);
+
 /* src/content/ui.js */
 (function (root) {
   'use strict';
@@ -4204,6 +4295,11 @@
   const TOGGLE_HIDE = 'Collapse';
   const MOBILE_MAX_WIDTH = 720;
   const TABLET_MAX_WIDTH = 1024;
+  // Between our buttons and what follows them, and before ServiceNow's search.
+  const HEADER_GAP = 8;
+  const CLEARANCE = 12;
+  // Below this a layout menu cannot show enough of a name to be of use.
+  const MIN_PRESETS_WIDTH = 72;
   const renderStateByContent = new WeakMap();
 
   function el(tag, opts = {}) {
@@ -4325,16 +4421,20 @@
   }
 
   /* "in 3 days", "overdue 2 days", … or null for anything but a deadline. */
-  function countdownBadge(meta, value) {
+  function countdownOf(meta, value) {
     const { parseSnDate, daysUntil, countdownTone, countdownLabel } = self.SNCRM.dates;
     const date = meta.countdown ? parseSnDate(value) : null;
     if (!date) return null;
     const days = daysUntil(date);
-    const text = countdownLabel(days);
-    return el('span', {
-      className: `sncrm-badge sncrm-badge-${countdownTone(days)}`,
-      text,
-      attrs: { title: `${meta.label}: ${text}` }
+    return { days, tone: countdownTone(days), text: countdownLabel(days) };
+  }
+
+  function countdownBadge(meta, value) {
+    const countdown = countdownOf(meta, value);
+    return countdown && el('span', {
+      className: `sncrm-badge sncrm-badge-${countdown.tone}`,
+      text: countdown.text,
+      attrs: { title: `${meta.label}: ${countdown.text}` }
     });
   }
 
@@ -4545,8 +4645,16 @@
     });
     presets.addEventListener('change', () => onPreset(presets.value));
     const facts = el('div', { className: 'sncrm-facts' });
+    // Stands in for the key facts there is no room for, and lists them below.
+    // As a popover the list closes on Escape or a click elsewhere, and nothing
+    // on the page can cover it.
+    const more = el('button', { className: 'sncrm-btn sncrm-more', attrs: { type: 'button', hidden: '' } });
+    const moreList = el('div', { className: 'sncrm-more-list', attrs: { popover: 'auto' } });
+    more.popoverTargetElement = moreList;
     const status = el('div', { className: 'sncrm-status', attrs: { role: 'status' } });
-    header.append(copyBtn, refreshBtn, configBtn, toggleBtn, presets, facts, status);
+    const beside = el('div', { className: 'sncrm-beside' });
+    beside.append(presets, facts, more, status);
+    header.append(copyBtn, refreshBtn, configBtn, toggleBtn, beside, moreList);
 
     // `body` owns layout/scroll/chrome. `content` holds the rendered fields.
     // Rendering wipes `content` only — the resize handle (appended to `body`
@@ -4560,7 +4668,7 @@
     });
     body.append(content);
     panel.append(header, body);
-    return { panel, body, content, presets, facts, status, toggleBtn };
+    return { panel, body, content, beside, presets, facts, more, moreList, status, toggleBtn };
   }
 
   /* Which field a click asks to go to. The whole card counts, except its links
@@ -4577,17 +4685,85 @@
   }
 
   function setCollapsed(shell, collapsed) {
-    const { panel, body, toggleBtn } = shell;
+    const { panel, body, more, toggleBtn } = shell;
     // Focus inside a part that disappears would fall back to the page.
-    if (collapsed && body.contains(document.activeElement)) toggleBtn.focus();
+    if ((collapsed ? body : more).contains(document.activeElement)) toggleBtn.focus();
     panel.classList.toggle('is-collapsed', collapsed);
     toggleBtn.textContent = collapsed ? TOGGLE_SHOW : TOGGLE_HIDE;
     toggleBtn.setAttribute('aria-expanded', String(!collapsed));
+    fitBesideButtons(shell);
   }
 
-  /* A short message beside the buttons, also read out by screen readers. */
+  /* Keep everything after the buttons clear of ServiceNow's own controls.
+   *
+   * Key facts that do not fit move to the list of a "+2" button instead, last
+   * ones first. The layout menu and messages are limited by the stylesheet, through
+   * --sncrm-room. */
+  function fitBesideButtons(shell) {
+    const { panel, beside, facts, more, toggleBtn } = shell;
+    if (!panel.isConnected) return;
+    const { right, top, bottom } = toggleBtn.getBoundingClientRect();
+    const { width, endsAt } = self.SNCRM.topBar.freeWidth({ start: right + HEADER_GAP, top, bottom, ignore: panel });
+    const room = Math.max(0, Math.floor(width - CLEARANCE));
+    beside.style.setProperty('--sncrm-room', `${room}px`);
+    beside.classList.toggle('is-cramped', room < MIN_PRESETS_WIDTH);
+    followResizeOf(shell, endsAt);
+
+    const all = Array.from(facts.children);
+    const tooWide = () => beside.getBoundingClientRect().width > room;
+    all.forEach((fact) => { fact.hidden = false; });
+    // Out of the row until it is needed. Hiding it would take its focus away.
+    more.style.position = 'absolute';
+    let shown = all.length;
+    while (panel.classList.contains('is-collapsed') && shown > 0 && tooWide()) {
+      shown -= 1;
+      all[shown].hidden = true;
+      more.hidden = false;
+      more.style.position = '';
+      more.textContent = `+${all.length - shown}`;
+    }
+    if (shown === all.length || tooWide()) more.hidden = true;
+    listMoreFacts(shell, all.slice(shown));
+  }
+
+  function listMoreFacts({ more, moreList }, left) {
+    more.title = left.map((fact) => Array.from(fact.children, (part) => part.textContent).join(': ')).join('\n');
+    more.setAttribute('aria-label', `${left.length} more key ${left.length === 1 ? 'fact' : 'facts'}`);
+    moreList.replaceChildren(...left.map((fact) => {
+      const copy = fact.cloneNode(true);
+      copy.hidden = false;
+      return copy;
+    }));
+    const button = more.getBoundingClientRect();
+    if (button.width) moreList.style.left = `${button.left}px`;
+    else if (moreList.hidePopover) moreList.hidePopover();
+  }
+
+  /* ServiceNow's search field may grow when it is used, so the element that
+   * ends the free space is watched. There is one panel at a time, and so one
+   * observer. It must stop with the panel: ServiceNow's header stays, and would
+   * keep the removed panel in memory. */
+  let following = null;
+
+  function followResizeOf(shell, element) {
+    if (following && following.shell === shell && following.element === element) return;
+    stopFollowing();
+    if (!element || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => fitBesideButtons(shell));
+    following = { shell, element, observer };
+    observer.observe(element);
+  }
+
+  function stopFollowing() {
+    if (following) following.observer.disconnect();
+    following = null;
+  }
+
+  /* A short message beside the buttons, also read out by screen readers. It
+   * takes the place of what is there while it shows. */
   function notify(shell, text) {
     const { status } = shell;
+    fitBesideButtons(shell);
     clearTimeout(status._sncrmTimer);
     status.textContent = text;
     if (text) status._sncrmTimer = setTimeout(() => { status.textContent = ''; }, 4000);
@@ -4620,20 +4796,32 @@
     box.animate([outline(0.9), outline(0.9), outline(0)], { duration: 1800, easing: 'ease-out' });
   }
 
+  /* Two short lines each, because the space is narrow. For a deadline the days
+   * left matter most, so they come first and the date moves up to the label. */
+  function buildKeyFact(meta, text) {
+    const countdown = countdownOf(meta, text);
+    const [date, time] = countdown ? text.split(/[ T]/) : [];
+    const label = countdown ? `${meta.label} ${date}` : meta.label;
+    // On the last day the hour counts too.
+    const hour = countdown && [0, 1].includes(countdown.days) && time && !/^0?0:00/.test(time) ? ` ${time.slice(0, 5)}` : '';
+    const fact = el('span', { className: 'sncrm-fact' });
+    fact.append(
+      el('span', { className: 'sncrm-fact-label', text: label }),
+      el('span', {
+        className: 'sncrm-fact-value' + (countdown ? ` is-${countdown.tone}` : ''),
+        text: countdown ? countdown.text + hour : text
+      })
+    );
+    return fact;
+  }
+
   function renderKeyFacts(shell, keys, results) {
     shell.facts.replaceChildren(...(keys || []).flatMap((key) => {
       const meta = byKey[key];
       const text = meta ? displayText(meta, results[key]) : '';
-      if (!text) return [];
-      const fact = el('span', { className: 'sncrm-fact' });
-      fact.append(
-        el('span', { className: 'sncrm-fact-label', text: meta.label }),
-        el('span', { className: 'sncrm-fact-value', text })
-      );
-      const badge = countdownBadge(meta, text);
-      if (badge) fact.append(badge);
-      return [fact];
+      return text ? [buildKeyFact(meta, text)] : [];
     }));
+    fitBesideButtons(shell);
   }
 
   function renderSkeleton(content, count = 6) {
@@ -4963,6 +5151,7 @@
   }
 
   function remove() {
+    stopFollowing();
     const e = existing();
     if (e && e.parentNode) e.parentNode.removeChild(e);
     removeShiftStyle();
@@ -5080,7 +5269,7 @@
 
   NS.ui = {
     buildShell, setCollapsed, notify, renderSkeleton, renderEmpty, renderValues, renderKeyFacts,
-    renderPresets, revealField, displayText, comparableText, mountInto, existing, remove, attachResize, effectiveColumnCount
+    fitBesideButtons, renderPresets, revealField, displayText, comparableText, mountInto, existing, remove, attachResize, effectiveColumnCount
   };
 })(typeof self !== 'undefined' ? self : globalThis);
 
@@ -5671,6 +5860,7 @@
 
     resizeHandler = () => {
       if (!settings || state !== S.MOUNTED) return;
+      ui.fitBesideButtons(cachedShell);
       const responsiveColumns = effectiveColumns();
       if (responsiveColumns === lastResponsiveColumns) return;
       lastResponsiveColumns = responsiveColumns;
@@ -6516,6 +6706,8 @@
       !!settings.descriptionAutoHeight
     );
     if (key === lastResultsKey) {
+      // The values are the same, but ServiceNow's top bar may have changed.
+      ui.fitBesideButtons(cachedShell);
       maybeScheduleCompletionPoll(results);
       log.debug('values unchanged, skipping render', { recordId: token });
       return { rendered: false, unchanged: true };

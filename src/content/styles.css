@@ -157,7 +157,7 @@
 
 /* The choice of layout matters only while the panel is open. */
 #sncrm-overview-panel .sncrm-presets {
-  max-width: 180px;
+  max-width: min(180px, var(--sncrm-room, 180px));
   padding: 6px 8px;
   background: #fff;
   color: var(--sncrm-fg);
@@ -173,40 +173,100 @@
   outline-offset: 2px;
 }
 #sncrm-overview-panel .sncrm-presets[hidden],
+#sncrm-overview-panel .is-cramped .sncrm-presets,
 #sncrm-overview-panel.is-collapsed .sncrm-presets { display: none; }
+
+/* What follows the buttons. ui.js measures the room there is before
+ * ServiceNow's own controls, and nothing here may be wider than that. */
+#sncrm-overview-panel .sncrm-beside {
+  position: relative;
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+}
 
 /* Key facts while collapsed. Like the rest of the header they let clicks
  * through to the ServiceNow bar underneath. */
-#sncrm-overview-panel .sncrm-facts { display: none; }
+#sncrm-overview-panel .sncrm-facts,
+#sncrm-overview-panel .sncrm-more { display: none; }
 #sncrm-overview-panel.is-collapsed .sncrm-facts {
   display: flex;
-  gap: 6px;
-  min-width: 0;
+  background: #fff;
+  border-radius: 8px;
 }
-#sncrm-overview-panel .sncrm-fact,
+#sncrm-overview-panel .sncrm-fact {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  padding: 0 8px;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+#sncrm-overview-panel .sncrm-fact[hidden] { display: none; }
+#sncrm-overview-panel .sncrm-fact + .sncrm-fact { border-left: 1px solid var(--sncrm-border-strong); }
+#sncrm-overview-panel .sncrm-fact-label {
+  color: var(--sncrm-muted);
+  font-size: 11px;
+}
+#sncrm-overview-panel .sncrm-fact-value {
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 12px;
+  font-weight: 600;
+}
+#sncrm-overview-panel .sncrm-fact-value.is-red { color: var(--sncrm-red); }
+#sncrm-overview-panel .sncrm-fact-value.is-orange { color: #b45309; }
+#sncrm-overview-panel .sncrm-fact-value.is-green { color: #047857; }
+#sncrm-overview-panel.is-collapsed .sncrm-more:not([hidden]) {
+  display: block;
+  padding: 7px 8px;
+}
+
+/* The facts behind the "+2" button. Starts below ServiceNow's bar, so that it
+ * cannot reach the search field; ui.js sets where it starts from the left. */
+#sncrm-overview-panel .sncrm-more-list {
+  inset: calc(var(--sncrm-topbar-height, 55px) + 4px) auto auto 0;
+  max-width: 320px;
+  margin: 0;
+  padding: 4px 0;
+  background: #fff;
+  color: var(--sncrm-fg);
+  border: 1px solid var(--sncrm-border-strong);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.18);
+  pointer-events: auto;
+}
+#sncrm-overview-panel .sncrm-more-list .sncrm-fact {
+  padding: 6px 12px;
+  border-left: 0;
+}
+#sncrm-overview-panel .sncrm-more-list .sncrm-fact-value {
+  max-width: none;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+/* A message covers what is beside the buttons, and is gone after a moment. It
+ * never takes up room of its own. */
+#sncrm-overview-panel .sncrm-status { position: absolute; }
 #sncrm-overview-panel .sncrm-status:not(:empty) {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 5px 10px;
+  top: 50%;
+  left: 0;
+  width: max-content;
+  max-width: max(120px, var(--sncrm-room, 320px));
+  padding: 4px 10px;
+  transform: translateY(-50%);
   background: #fff;
   border: 1px solid var(--sncrm-border-strong);
   border-radius: 8px;
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
   font-size: 12px;
-  line-height: 1.4;
-  white-space: nowrap;
+  line-height: 1.25;
 }
-#sncrm-overview-panel .sncrm-fact-label { color: var(--sncrm-muted); }
-#sncrm-overview-panel .sncrm-fact-value {
-  max-width: 160px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  font-weight: 600;
-}
-@media (max-width: 1200px) {
-  #sncrm-overview-panel.is-collapsed .sncrm-facts { display: none; }
-}
+#sncrm-overview-panel .sncrm-beside:has(.sncrm-status:not(:empty)) > :not(.sncrm-status) { opacity: 0; }
 
 /* Field names lead to the field on the form. */
 #sncrm-overview-panel .sncrm-jump {
@@ -239,6 +299,7 @@
     transform: none;
   }
   #sncrm-overview-panel .sncrm-header .sncrm-presets,
+  #sncrm-overview-panel .sncrm-header .sncrm-facts,
   #sncrm-overview-panel .sncrm-header .sncrm-btn:not(.sncrm-btn-toggle) {
     display: none;
   }

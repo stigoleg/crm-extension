@@ -520,6 +520,7 @@
 
     resizeHandler = () => {
       if (!settings || state !== S.MOUNTED) return;
+      ui.fitBesideButtons(cachedShell);
       const responsiveColumns = effectiveColumns();
       if (responsiveColumns === lastResponsiveColumns) return;
       lastResponsiveColumns = responsiveColumns;
@@ -1365,6 +1366,8 @@
       !!settings.descriptionAutoHeight
     );
     if (key === lastResultsKey) {
+      // The values are the same, but ServiceNow's top bar may have changed.
+      ui.fitBesideButtons(cachedShell);
       maybeScheduleCompletionPoll(results);
       log.debug('values unchanged, skipping render', { recordId: token });
       return { rendered: false, unchanged: true };

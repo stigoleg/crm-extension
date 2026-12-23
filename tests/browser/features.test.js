@@ -23,7 +23,7 @@ test('clicking a card scrolls to the field inside ServiceNow and focuses it', as
   await page.locator('[data-sncrm-field="description"] .sncrm-jump').press('Enter');
   assert.equal(await focusedField(page), 'description');
   await page.waitForFunction(() => {
-    const field = document.querySelector('macroponent-crm').shadowRoot.querySelector('textarea');
+    const field = document.querySelector('macroponent-crm').shadowRoot.querySelector('now-textarea').shadowRoot.querySelector('textarea');
     const { top, bottom } = field.getBoundingClientRect();
     return top >= 0 && bottom <= window.innerHeight;
   });
@@ -43,22 +43,19 @@ test('the overview is copied from the form', async () => {
   assert.ok(text.endsWith(`[Open in ServiceNow](${record('a')})`));
 });
 
-test('key facts show while collapsed, let clicks through, and hide on narrow windows', async () => {
+test('key facts show while collapsed and let clicks through', async () => {
   const page = await openPage(record('a'));
   await panelWith(page, 'Harbour bid');
   const facts = page.locator('.sncrm-facts');
   assert.equal(await facts.isVisible(), false);
   await page.locator('.sncrm-btn-toggle').click();
-  assert.match(await facts.innerText(), /Stage\s+Proposal\s+APPS Status\s+Active\s+Due Date\s+01\.02\.2020\s+overdue/);
+  assert.match(await facts.innerText(), /Stage\s+Proposal\s+APPS Status\s+Active/);
 
   const box = await page.locator('.sncrm-fact').first().boundingBox();
   const onPanel = await page.evaluate(([x, y]) => (
     Boolean(document.elementFromPoint(x, y).closest('#sncrm-overview-panel'))
   ), [box.x + 10, box.y + 10]);
   assert.equal(onPanel, false, 'clicks must reach ServiceNow');
-
-  await page.setViewportSize({ width: 1000, height: 800 });
-  assert.equal(await facts.isVisible(), false);
 });
 
 test('Chrome accepts the shortcut, and it toggles the panel', async () => {

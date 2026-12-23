@@ -17,15 +17,23 @@ const record = (id) => `${CRM}/record/x_ssasi_crm_opportunity/${id.repeat(32)}`;
 
 const DEALS = {
   a: { account: 'Acme', opportunity_name: 'Harbour bid', stage: 'Proposal', apps_status: 'Active', due_date: '01.02.2020' },
-  b: { account: 'Beta', opportunity_name: 'Rail bid', stage: 'Won', apps_status: 'Closed', due_date: '' }
+  b: { account: 'Beta', opportunity_name: 'Rail bid', stage: 'Won', apps_status: 'Closed', due_date: '' },
+  c: { account: 'Coast', opportunity_name: 'Ferry bid', stage: 'Abandoned by Us', apps_status: '', due_date: '31.10.2024 12:00:00' }
 };
 
 /* A single-page mock: a list that opens records with pushState, and a form that
- * paints a moment later inside a shadow root, as ServiceNow does. */
+ * paints a moment later inside a shadow root, as ServiceNow does. The header is
+ * laid out like the real one: a logo, room for our buttons, then the search. */
 const MOCK = `<!doctype html><meta charset="utf-8"><title>Mock CRM</title>
+<body style="margin: 0; font: 14px sans-serif">
 <style>
-  body { margin: 0; font: 14px sans-serif }
-  .top { height: 55px; background: #032d42; color: #fff }
+  :host { display: block }
+  .top { position: relative; height: 55px; box-sizing: border-box; background: #fff; border-bottom: 1px solid #ddd }
+  .top b { position: absolute; left: 24px; top: 14px; font-size: 24px }
+  .search { position: absolute; left: var(--search-left, 720px); right: 230px; top: 8px; height: 36px; box-sizing: border-box;
+    border: 1px solid #b9b9c3; border-radius: 4px; padding: 0 12px }
+  #record { padding: 0 24px 24px }
+  .search input { width: 100%; height: 100%; border: 0; padding: 0; outline: 0 }
   .now-textarea-field { width: 100%; box-sizing: border-box; min-height: 120px; padding: 12px; resize: vertical }
 </style>
 <macroponent-crm app-id="crm" macroponent-namespace="x_ssasi"></macroponent-crm>
@@ -35,6 +43,23 @@ const MOCK = `<!doctype html><meta charset="utf-8"><title>Mock CRM</title>
   app.append(...document.querySelectorAll('style'));
   const main = document.createElement('main');
   app.append(main);
+  // The search field has a shadow root of its own, and its border is on a wrapper.
+  customElements.define('crm-header', class extends HTMLElement {
+    connectedCallback() {
+      const root = this.attachShadow({ mode: 'open' });
+      root.innerHTML = '<div class="top"><b>CRM</b><div class="search"><input aria-label="Search"></div></div>';
+      root.prepend(app.querySelector('style').cloneNode(true));
+    }
+  });
+  // So does a text area, as on the real form.
+  customElements.define('now-textarea', class extends HTMLElement {
+    connectedCallback() {
+      const root = this.attachShadow({ mode: 'open' });
+      root.innerHTML = '<textarea name="description" class="now-textarea-field"></textarea>';
+      root.firstChild.value = this.getAttribute('value');
+      root.prepend(app.querySelector('style').cloneNode(true));
+    }
+  });
   customElements.define('now-record-string', class extends HTMLElement {
     connectedCallback() {
       const input = document.createElement('input');
@@ -45,18 +70,20 @@ const MOCK = `<!doctype html><meta charset="utf-8"><title>Mock CRM</title>
     }
   });
   function show() {
-    const m = /opportunity\\/([ab])/.exec(location.pathname);
+    const m = /opportunity\\/([a-c])/.exec(location.pathname);
     main.replaceChildren();
-    if (!m) { main.innerHTML = '<div class="top">List</div><a id="open" href="#">Harbour bid</a>'; return; }
+    if (!m) { main.innerHTML = '<a id="open" href="#">Harbour bid</a>'; return; }
     setTimeout(() => {
       const deal = DEALS[m[1]];
-      main.innerHTML = '<div class="top">Record</div><div id="record">' +
+      main.innerHTML = '<div id="record">' +
         '<span class="sn-section-header collapsable" aria-expanded="true">Opportunity Information</span>' +
         Object.entries(deal).map(([k, v]) => '<div class="sn-form-field"><label>' + k + '</label><now-record-string name="' + k + '" value="' + v + '"></now-record-string></div>').join('') +
         '<div style="height:1400px"></div>' +
-        '<div class="sn-form-field"><label>Description</label><textarea name="description" class="now-textarea-field">Scope of work</textarea></div></div>';
+        '<div class="sn-form-field"><label>Description</label><now-textarea value="Scope of work"></now-textarea></div></div>';
     }, 300);
   }
+  // One header for the whole visit, like ServiceNow's.
+  main.before(document.createElement('crm-header'));
   window.go = (url) => { history.pushState({}, '', url); show(); };
   show();
 </script>`;

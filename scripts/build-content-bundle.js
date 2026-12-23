@@ -26,6 +26,7 @@ const sourceFiles = [
   'src/content/extractors.js',
   'src/content/section-expander.js',
   'src/content/original-description-enhancer.js',
+  'src/content/top-bar.js',
   'src/content/ui.js',
   'src/content/navigation.js',
   'src/content/controller.js',

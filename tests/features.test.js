@@ -137,6 +137,29 @@ test('the collapsed panel shows key facts, including fields outside the layout',
   page.close();
 });
 
+test('the hour of a deadline shows once it is today or tomorrow', async () => {
+  const pad = (n) => String(n).padStart(2, '0');
+  const inDays = (days) => {
+    const date = new Date();
+    date.setDate(date.getDate() + days);
+    return `${pad(date.getDate())}.${pad(date.getMonth() + 1)}.${date.getFullYear()}`;
+  };
+  for (const [days, time, shown] of [
+    [0, ' 12:00:00', 'today 12:00'],
+    [1, ' 09:30:00', 'tomorrow 09:30'],
+    [1, ' 00:00:00', 'tomorrow'],
+    [0, '', 'today'],
+    [5, ' 12:00:00', 'in 5 days']
+  ]) {
+    const page = await open({
+      body: recordHtml({ due_date: inDays(days) + time }),
+      settings: { fieldLayout: layout('account'), collapsedFields: ['due_date'] }
+    });
+    assert.deepEqual(facts(page), [`Due Date ${inDays(days)} ${shown}`]);
+    page.close();
+  }
+});
+
 test('key facts skip blank fields, follow changes and can be turned off', async () => {
   const page = await open({
     body: recordHtml({ apps_status: '' }),
