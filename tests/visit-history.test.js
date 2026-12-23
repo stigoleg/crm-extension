@@ -184,6 +184,28 @@ test('the old form lingering after moving on is not stored for the new record', 
   assert.deepEqual(await visit(local, 1200, { stage: 'Lead' }, { url: recordUrl(RECORD_B) }), {});
 });
 
+test('two records that show the same values are still told apart', async () => {
+  // A small layout, and two deals with the same customer at the same stage.
+  const settings = { fieldLayout: layout('account', 'stage'), collapsedFields: [] };
+  const moveFromAToB = async (name, wait) => {
+    const local = {};
+    await visit(local, 0, { stage: 'Lead' }, { settings, url: recordUrl(RECORD_B) });
+    return visit(local, 600, { stage: 'Won' }, {
+      settings,
+      during: async (page) => {
+        page.goTo(recordUrl(RECORD_B));
+        page.$('#record').remove();
+        page.document.body.insertAdjacentHTML('beforeend', recordHtml({ opportunity_name: name, stage: 'Won' }));
+        await page.tick(wait);
+      }
+    });
+  };
+  assert.deepEqual(await moveFromAToB('Rail bid', 10_000), { stage: 'Changed from Lead' });
+  // With the same name as well, it takes longer to be sure the old form is gone.
+  assert.deepEqual(await moveFromAToB('Harbour bid', 10_000), {});
+  assert.deepEqual(await moveFromAToB('Harbour bid', 45_000), { stage: 'Changed from Lead' });
+});
+
 test('a field that is not on the form, or in a closed section, is not a change', async () => {
   const local = {};
   await visit(local, 0);

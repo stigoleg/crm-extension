@@ -986,7 +986,8 @@
       }
       values[key] = visitHistory.keep(text, meta.renderAs === 'markdown');
     }
-    const { changes, checkAgainIn } = visits.observe(values);
+    const { opportunity_name: name } = extractAll(scope, ['opportunity_name']);
+    const { changes, checkAgainIn } = visits.observe(values, name.value || '');
     if (checkAgainIn) {
       settleTimer = setTimeout(() => {
         markExtractorCacheDirty();

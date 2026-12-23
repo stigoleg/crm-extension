@@ -1860,6 +1860,8 @@
    * long as the panel waits for slow fields. */
   const VALUE_SETTLE_MS = 3000;
   const BLANK_SETTLE_MS = 30 * 1000;
+  // Longest the previous record's form may stay up after moving to another.
+  const OLD_FORM_MS = 30 * 1000;
 
   /* Tells texts apart without keeping them (cyrb53, a public-domain hash). */
   function fingerprint(text) {
@@ -1945,8 +1947,8 @@
     let entry = null;        // null until read
     let opening = 0;
     let seen = {};           // { [field]: { value, since } }
-    let lastValues = '';
-    let left = null;         // the record before this one: { key, values }
+    let shown = '';          // the form as last observed
+    let left = null;         // the record before this one: { key, shown, at }
     let savedAt = 0;
     let dirty = false;
     let pruned = false;
@@ -2005,11 +2007,11 @@
         if (!isHidden()) entry.at = Date.now();
         if (dirty || entry.at !== savedAt) save();
       }
-      left = { key, values: lastValues };
+      left = { key, shown, at: Date.now() };
       opening += 1;
       key = null;
       entry = null;
-      lastValues = '';
+      shown = '';
     }
 
     function changesIn(values) {
@@ -2024,9 +2026,10 @@
     }
 
     /* `values`: what the form shows now, as { [field]: keep(…) }, without
-     * fields that are not on it. Returns the changes to mark, and in how many
+     * fields that are not on it. `name`: the name of the opportunity on the
+     * form, which may not be among them. Returns the changes to mark, and in how many
      * milliseconds to look again when some values have yet to settle. */
-    function observe(values) {
+    function observe(values, name) {
       if (!entry) return { changes: {}, checkAgainIn: 0 };
       if (isHidden()) return { changes: changesIn(values), checkAgainIn: 0 };
       const now = Date.now();
@@ -2034,9 +2037,13 @@
         begin();
         return { changes: {}, checkAgainIn: 0 };
       }
-      lastValues = JSON.stringify(values);
+      shown = JSON.stringify([name, values]);
       // After moving to another record, the old form can stay up for a while.
-      if (left && left.key !== key && left.values === lastValues) return { changes: {}, checkAgainIn: 0 };
+      // Two records can also look alike, so that is only assumed for so long.
+      if (left && left.key !== key && left.shown === shown) {
+        const wait = left.at + OLD_FORM_MS - now;
+        if (wait > 0) return { changes: {}, checkAgainIn: wait };
+      }
       left = null;
       entry.at = now;
 
@@ -6130,7 +6137,8 @@
       }
       values[key] = visitHistory.keep(text, meta.renderAs === 'markdown');
     }
-    const { changes, checkAgainIn } = visits.observe(values);
+    const { opportunity_name: name } = extractAll(scope, ['opportunity_name']);
+    const { changes, checkAgainIn } = visits.observe(values, name.value || '');
     if (checkAgainIn) {
       settleTimer = setTimeout(() => {
         markExtractorCacheDirty();
