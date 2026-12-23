@@ -4,6 +4,12 @@
   "description": "Injects a configurable opportunity overview panel on ServiceNow CRM opportunity record pages.",
   "version": "1.1.0",
   "minimum_chrome_version": "116",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
   "action": {
     "default_title": "ServiceNow CRM Overview",
     "default_popup": "src/popup/popup.html"
@@ -15,14 +21,16 @@
   "background": {
     "service_worker": "src/background/service-worker.js"
   },
-  "permissions": ["storage", "tabs", "scripting", "webNavigation"],
+  "permissions": ["storage", "scripting"],
   "host_permissions": [
-    "https://*/x/ssasi/crm/record/x_ssasi_crm_opportunity/*"
+    "https://*.service-now.com/*",
+    "https://thehub.soprasteria.com/*"
   ],
   "content_scripts": [
     {
       "matches": [
-        "https://*/x/ssasi/crm/record/x_ssasi_crm_opportunity/*"
+        "https://*.service-now.com/x/ssasi/crm/record/x_ssasi_crm_opportunity/*",
+        "https://thehub.soprasteria.com/x/ssasi/crm/record/x_ssasi_crm_opportunity/*"
       ],
       "js": ["src/content/content-script.bundle.js"],
       "css": ["src/content/styles.css"],

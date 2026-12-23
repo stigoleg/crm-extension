@@ -2,6 +2,7 @@
   'use strict';
   const NS = (root.SNCRM = root.SNCRM || {});
   const log = NS.log.make('desc');
+  const { parentElementOrHost, textOf } = NS.dom;
   const storage = NS.storage;
   const FIELD_CLASS = 'sncrm-original-description-field';
   const FLOW_CLASS = 'sncrm-original-description-flow';
@@ -64,19 +65,6 @@
   let dragState = null;
   let dragFrameHandle = null;
   let pendingDragHeight = null;
-
-  function parentElementOrHost(node) {
-    if (!node) return null;
-    if (node.parentElement) return node.parentElement;
-    const rootNode = node.getRootNode && node.getRootNode();
-    return rootNode && rootNode.host instanceof Element ? rootNode.host : null;
-  }
-
-  function textOf(el) {
-    if (!el) return '';
-    const t = (el.innerText || el.textContent || '').replace(/\u00A0/g, ' ');
-    return t.replace(/\s+/g, ' ').trim();
-  }
 
   function matchesEditor(node) {
     if (!node || !(node instanceof Element)) return false;

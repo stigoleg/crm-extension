@@ -654,8 +654,3 @@ textarea.sncrm-original-description-editor,
   margin: 0.8em 0;
 }
 
-#sncrm-overview-panel .sncrm-footer {
-  padding: 6px 14px 10px;
-  color: var(--sncrm-muted);
-  font-size: 11px;
-}

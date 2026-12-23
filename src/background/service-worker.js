@@ -42,7 +42,6 @@ const CONTENT_STYLE_FILES = Object.freeze(
     ? CONTENT_SCRIPT_ENTRY.css.slice()
     : []
 );
-const confirmedContentScriptTabs = new Set();
 const pendingInjections = new Map();
 
 function normalizeSupportedUrl(tabUrl) {
@@ -57,13 +56,12 @@ function updateBadgeForTab(tabId, tabUrl) {
   chrome.action.setBadgeText({ tabId, text });
 }
 
+/* Ask the page every time. A remembered answer goes stale when the document is
+ * replaced, and Chrome stops this worker whenever it is idle. */
 async function hasContentScript(tabId) {
-  if (confirmedContentScriptTabs.has(tabId)) return true;
   try {
     const response = await chrome.tabs.sendMessage(tabId, { type: MSG.GET_STATUS });
-    const ok = Boolean(response && response.ok);
-    if (ok) confirmedContentScriptTabs.add(tabId);
-    return ok;
+    return Boolean(response && response.ok);
   } catch {
     return false;
   }
@@ -72,7 +70,6 @@ async function hasContentScript(tabId) {
 async function injectContentScript(tabId, tabUrl) {
   const supportedUrl = normalizeSupportedUrl(tabUrl);
   if (!tabId || !supportedUrl) return false;
-  if (confirmedContentScriptTabs.has(tabId)) return false;
   const pending = pendingInjections.get(tabId);
   if (pending && pending.url === supportedUrl) return pending.promise;
   if (!CONTENT_SCRIPT_FILES.length) return false;
@@ -91,7 +88,6 @@ async function injectContentScript(tabId, tabUrl) {
       target: { tabId },
       files: CONTENT_SCRIPT_FILES
     });
-    confirmedContentScriptTabs.add(tabId);
     return true;
   })().catch((e) => {
     swLog.debug('content script fallback skipped', {
@@ -135,6 +131,9 @@ function openOptions() {
   });
 }
 
+/* Also covers opening a record from a list without a page load: Chrome reports
+ * that as `loading` with the new URL, then `complete`. The address is only
+ * visible on hosts the manifest grants. */
 chrome.tabs.onUpdated.addListener((tabId, info, tab) => {
   if (info.status === 'loading' || info.url) {
     updateBadgeForTab(tabId, tab && tab.url);
@@ -155,21 +154,7 @@ chrome.tabs.onActivated.addListener(async ({ tabId }) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  confirmedContentScriptTabs.delete(tabId);
   pendingInjections.delete(tabId);
-});
-
-chrome.webNavigation.onCommitted.addListener(({ tabId, frameId, url: nextUrl }) => {
-  if (frameId !== 0) return;
-  confirmedContentScriptTabs.delete(tabId);
-  pendingInjections.delete(tabId);
-  updateBadgeForTab(tabId, nextUrl);
-});
-
-chrome.webNavigation.onHistoryStateUpdated.addListener(({ tabId, frameId, url: nextUrl }) => {
-  if (frameId !== 0) return;
-  updateBadgeForTab(tabId, nextUrl);
-  injectContentScript(tabId, nextUrl);
 });
 
 /* Tabs that were open during an install or update run no content script, or one

@@ -153,6 +153,8 @@ function prepareWindow(window) {
   window.Element.prototype.scrollIntoView = function scrollIntoView() {
     window.__scrolledTo = this;
   };
+  // jsdom has no Navigation API; `goTo` reports navigations through this.
+  window.navigation = new window.EventTarget();
   window.Element.prototype.setPointerCapture = function setPointerCapture() {};
   window.Element.prototype.releasePointerCapture = function releasePointerCapture() {};
 }
@@ -204,6 +206,11 @@ function openRecord({ body = recordHtml(), settings, sync, local, url = recordUr
     $$: (selector) => Array.from(window.document.querySelectorAll(selector)),
     panel: () => window.document.getElementById('sncrm-overview-panel'),
     state: () => window.SNCRM.controller._state(),
+    /* The page's own router: the event comes first, then the URL changes. */
+    goTo: (next) => {
+      window.navigation.dispatchEvent(new window.Event('navigate'));
+      window.history.pushState({}, '', next);
+    },
     saveSettings: (patch) => env.chrome.storage.sync.set(settingsStore(patch)),
     close: () => {
       // As in a browser, the page is told before it goes away.

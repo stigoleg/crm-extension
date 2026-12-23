@@ -3,6 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const { JSDOM } = require('jsdom');
+const { sourceOf } = require('./helpers/scripts');
 const { installClock } = require('./helpers/page');
 
 let passed = 0;
@@ -74,9 +75,7 @@ function makeDom(html, url) {
 }
 
 function loadScript(window, relPath) {
-  if (relPath === 'src/content/controller.js') loadScript(window, 'src/shared/schedule.js');
-  const src = fs.readFileSync(path.join(__dirname, '..', relPath), 'utf8');
-  window.eval(src);
+  window.eval(sourceOf(relPath));
 }
 
 function makeLog() {

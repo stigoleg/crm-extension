@@ -59,6 +59,7 @@ function createNavigationEnv({ withNavigationApi = false } = {}) {
     }
   };
 
+  const originalPushState = history.pushState;
   const window = {
     location,
     history,
@@ -133,6 +134,7 @@ function createNavigationEnv({ withNavigationApi = false } = {}) {
     changes,
     intervals,
     navigationListeners,
+    originalPushState,
     timeouts,
     windowListeners,
     window
@@ -147,12 +149,13 @@ async function run() {
 
     assertEqual(env.intervals.size, 0, 'expected no permanent polling interval at startup');
 
-    env.window.history.pushState({}, '', '/record/next');
+    env.window.location.href = 'https://example.com/record/next';
+    env.windowListeners.get('popstate')();
 
-    assertEqual(env.changes.length, 1, 'expected pushState to emit one navigation change');
+    assertEqual(env.changes.length, 1, 'expected popstate to emit one navigation change');
     assertEqual(env.changes[0].prev, 'https://example.com/start', 'expected the previous URL to be tracked');
     assertEqual(env.changes[0].now, 'https://example.com/record/next', 'expected the new URL to be reported');
-    assertEqual(env.intervals.size, 1, 'expected a short-lived poll interval after pushState');
+    assertEqual(env.intervals.size, 1, 'expected a short-lived poll interval after the signal');
     assertEqual(Array.from(env.intervals.values())[0].delay, 25, 'expected fallback polling to use NAV_POLL_MS');
     assertEqual(Array.from(env.timeouts.values())[0].delay, 2000, 'expected the poll window to auto-stop after 2s');
 
@@ -197,25 +200,17 @@ async function run() {
     assert(!env.navigationListeners.has('navigate'), 'expected stop() to remove the navigation API listener');
   });
 
-  test('stopping an older watcher does not remove a newer history patch', async () => {
-    const env = createNavigationEnv();
-    const secondaryChanges = [];
-    const stopPrimary = env.stop;
-    const stopSecondary = env.window.SNCRM.navigation.start((now, prev) => {
-      secondaryChanges.push({ now, prev });
-    });
+  test('the watcher leaves the history functions alone and keeps nothing after stop()', async () => {
+    const env = createNavigationEnv({ withNavigationApi: true });
+    assertEqual(env.window.history.pushState, env.originalPushState, 'expected pushState not to be wrapped');
 
-    stopPrimary();
-    env.window.history.pushState({}, '', '/record/from-secondary');
+    env.window.location.href = 'https://example.com/record/next';
+    env.windowListeners.get('popstate')();
+    env.stop();
 
-    assertEqual(secondaryChanges.length, 1, 'expected the newer watcher to keep receiving pushState events');
-    assertEqual(
-      secondaryChanges[0].now,
-      'https://example.com/record/from-secondary',
-      'expected the newer watcher to observe the committed URL after the older stop() runs'
-    );
-
-    stopSecondary();
+    assertEqual(env.windowListeners.size, 0, 'expected no window listeners after stop()');
+    assertEqual(env.navigationListeners.size, 0, 'expected no Navigation API listeners after stop()');
+    assertEqual(env.intervals.size + env.timeouts.size, 0, 'expected no timers after stop()');
   });
 
   await Promise.all(pending);

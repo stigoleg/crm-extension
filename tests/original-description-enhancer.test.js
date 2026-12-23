@@ -3,6 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const { JSDOM } = require('jsdom');
+const { sourceOf } = require('./helpers/scripts');
 
 let passed = 0;
 let failed = 0;
@@ -86,8 +87,7 @@ function makeDom(html) {
 }
 
 function loadScript(window, relPath) {
-  const src = fs.readFileSync(path.join(__dirname, '..', relPath), 'utf8');
-  window.eval(src);
+  window.eval(sourceOf(relPath));
 }
 
 function makeLog() {

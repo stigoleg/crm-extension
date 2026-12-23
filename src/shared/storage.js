@@ -4,8 +4,7 @@
   const { STORAGE_KEY, SETTINGS_VERSION } = NS.constants;
   const log = NS.log.make('storage');
   const DEFAULT_COLUMNS = 3;
-  const MAX_LAYOUT_COLUMNS = 4;
-  const FULL_SPAN_KEYS = new Set(['description', 'next_step', 'apps_comments']);
+  const { extensionContext, fieldLayout } = NS;
 
   const DEFAULT_FIELDS = [
     'account',
@@ -22,56 +21,6 @@
     'description',
     'next_step'
   ];
-
-  function normalizeSpan(span, fallback) {
-    const value = Number.isFinite(span) ? Math.round(span) : fallback;
-    return Math.max(1, Math.min(MAX_LAYOUT_COLUMNS, value || 1));
-  }
-
-  function defaultSpanForKey(key, columns) {
-    return FULL_SPAN_KEYS.has(key) ? columns : 1;
-  }
-
-  function fieldLayoutFromKeys(keys, columns) {
-    return (keys || []).map((key) => ({
-      type: 'field',
-      key,
-      span: defaultSpanForKey(key, columns)
-    }));
-  }
-
-  function selectedFieldsFromLayout(layout) {
-    const out = [];
-    const seen = new Set();
-    for (const item of layout || []) {
-      if (!item || item.type !== 'field' || typeof item.key !== 'string' || seen.has(item.key)) continue;
-      seen.add(item.key);
-      out.push(item.key);
-    }
-    return out;
-  }
-
-  /* Backwards-compatibility: the first registry used camelCase keys. Map old
-   * selections to their current canonical column names so user settings
-   * survive the upgrade. Unknown legacy keys are silently dropped. */
-  const LEGACY_KEY_MAP = Object.freeze({
-    name: 'opportunity_name',
-    dueDate: 'due_date',
-    closeDate: 'close_date',
-    appsStatus: 'apps_status',
-    appsClientOwner: 'apps_client_developer',
-    appsCommunity: 'apps_community',
-    appsOpportunityManager: 'apps_opportunity_manager',
-    appsOpportunityTeam: 'apps_opportunity_team',
-    nextStep: 'next_step',
-    shortDescription: 'short_description',
-    assignedTo: 'opportunity_owner',
-    appsDealType: 'contract_category',
-    appsRegion: 'region',
-    workNotes: 'work_notes',
-    createdOn: 'sys_created_on',
-    updatedOn: 'sys_updated_on'
-  });
 
   const DEFAULTS = Object.freeze({
     version: SETTINGS_VERSION,
@@ -97,7 +46,7 @@
     /* If true, the Description block grows to fit its content (no internal
      * scrollbar). The panel scrollbar takes over for very long content. */
     descriptionAutoHeight: true,
-    fieldLayout: fieldLayoutFromKeys(DEFAULT_FIELDS, DEFAULT_COLUMNS),
+    fieldLayout: fieldLayout.fromKeys(DEFAULT_FIELDS, DEFAULT_COLUMNS),
     selectedFields: DEFAULT_FIELDS.slice()
   });
   const SETTING_KEYS = Object.freeze(
@@ -110,64 +59,6 @@
   let extensionContextInvalidated = false;
 
   function clone(v) { return JSON.parse(JSON.stringify(v)); }
-
-  function isExtensionContextInvalidatedError(error) {
-    const message = error && typeof error.message === 'string'
-      ? error.message
-      : String(error || '');
-    return /Extension context invalidated/i.test(message);
-  }
-
-  function normalizeFieldKeys(keys) {
-    const migrated = (keys || [])
-      .filter((k) => typeof k === 'string')
-      .map((k) => LEGACY_KEY_MAP[k] || k);
-    const seen = new Set();
-    const deduped = [];
-    for (const k of migrated) {
-      if (seen.has(k)) continue;
-      seen.add(k);
-      deduped.push(k);
-    }
-    return deduped;
-  }
-
-  function normalizeFieldLayout(items, columns) {
-    const out = [];
-    const seenFields = new Set();
-    let emptyIndex = 0;
-    for (const item of items || []) {
-      if (!item) continue;
-      if (typeof item === 'string') {
-        const key = LEGACY_KEY_MAP[item] || item;
-        if (seenFields.has(key)) continue;
-        seenFields.add(key);
-        out.push({
-          type: 'field',
-          key,
-          span: defaultSpanForKey(key, columns)
-        });
-        continue;
-      }
-      if (item.type === 'empty') {
-        out.push({
-          type: 'empty',
-          id: typeof item.id === 'string' && item.id ? item.id : `empty-${emptyIndex++}`,
-          span: 1
-        });
-        continue;
-      }
-      const key = typeof item.key === 'string' ? (LEGACY_KEY_MAP[item.key] || item.key) : '';
-      if (!key || seenFields.has(key)) continue;
-      seenFields.add(key);
-      out.push({
-        type: 'field',
-        key,
-        span: normalizeSpan(item.span, defaultSpanForKey(key, columns))
-      });
-    }
-    return out;
-  }
 
   /* Shape-validate persisted settings. Unknown fields are dropped. Missing
    * fields fall back to defaults. Returning a fresh object keeps callers free
@@ -200,14 +91,14 @@
     const hasFieldLayout = Array.isArray(raw.fieldLayout);
     const hasSelectedFields = Array.isArray(raw.selectedFields);
     if (hasFieldLayout) {
-      out.fieldLayout = normalizeFieldLayout(raw.fieldLayout, out.columns);
+      out.fieldLayout = fieldLayout.normalize(raw.fieldLayout, out.columns);
     } else if (hasSelectedFields) {
-      out.fieldLayout = fieldLayoutFromKeys(normalizeFieldKeys(raw.selectedFields), out.columns);
+      out.fieldLayout = fieldLayout.fromKeys(fieldLayout.normalizeKeys(raw.selectedFields), out.columns);
     }
     if (!hasFieldLayout && !hasSelectedFields) {
-      out.fieldLayout = fieldLayoutFromKeys(DEFAULT_FIELDS, out.columns);
+      out.fieldLayout = fieldLayout.fromKeys(DEFAULT_FIELDS, out.columns);
     }
-    out.selectedFields = selectedFieldsFromLayout(out.fieldLayout);
+    out.selectedFields = fieldLayout.keysOf(out.fieldLayout);
     out.version = SETTINGS_VERSION;
     return out;
   }
@@ -234,7 +125,7 @@
       const res = await chrome.storage.sync.get([STORAGE_KEY, ...Object.values(STORAGE_ITEM_KEYS)]);
       return normalize(readRawSettings(res));
     } catch (e) {
-      if (isExtensionContextInvalidatedError(e)) {
+      if (extensionContext.isInvalidated(e)) {
         extensionContextInvalidated = true;
         log.debug('extension context invalidated during read; using defaults');
         return clone(DEFAULTS);
@@ -248,7 +139,7 @@
     const current = await get();
     const nextPatch = { ...patch };
     if (!Object.prototype.hasOwnProperty.call(nextPatch, 'fieldLayout') && Array.isArray(nextPatch.selectedFields)) {
-      nextPatch.fieldLayout = fieldLayoutFromKeys(normalizeFieldKeys(nextPatch.selectedFields), current.columns);
+      nextPatch.fieldLayout = fieldLayout.fromKeys(fieldLayout.normalizeKeys(nextPatch.selectedFields), current.columns);
     }
     const next = normalize({ ...current, ...nextPatch });
     const entries = {};
@@ -266,7 +157,7 @@
       log.debug('saved', merged);
       return merged;
     } catch (e) {
-      if (isExtensionContextInvalidatedError(e)) {
+      if (extensionContext.isInvalidated(e)) {
         extensionContextInvalidated = true;
         log.debug('extension context invalidated during write; skipping persist');
         return next;

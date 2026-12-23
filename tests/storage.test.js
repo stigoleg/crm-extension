@@ -4,7 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const vm = require('vm');
 
-const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'shared', 'storage.js'), 'utf8');
+const src = require('./helpers/scripts').sourceOf('src/shared/storage.js');
 
 let passed = 0;
 let failed = 0;

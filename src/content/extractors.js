@@ -2,6 +2,7 @@
   'use strict';
   const NS = (root.SNCRM = root.SNCRM || {});
   const log = NS.log.make('extract');
+  const { parentElementOrHost, textOf } = NS.dom;
   const {
     byKey,
     findByLabel,
@@ -94,13 +95,6 @@
     return results;
   }
 
-  function parentElementOrHost(node) {
-    if (!node) return null;
-    if (node.parentElement) return node.parentElement;
-    const rootNode = node.getRootNode && node.getRootNode();
-    return rootNode && rootNode.host instanceof Element ? rootNode.host : null;
-  }
-
   function ancestorElements(node, stopEl) {
     const out = [];
     let cur = node instanceof Element ? node : parentElementOrHost(node);
@@ -110,12 +104,6 @@
       cur = parentElementOrHost(cur);
     }
     return out;
-  }
-
-  function textOf(el) {
-    if (!el) return '';
-    const t = (el.innerText || el.textContent || '').replace(NBSP_RE, ' ');
-    return t.replace(WHITESPACE_RE, ' ').trim();
   }
 
   function matchesSelector(el, selector) {

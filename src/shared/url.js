@@ -3,9 +3,8 @@
   const NS = (root.SNCRM = root.SNCRM || {});
   const { SUPPORTED_PATH_PREFIX, SUPPORTED_SCHEMES } = NS.constants;
 
-  /* Authoritative runtime gate. Host-agnostic because ServiceNow CRM is
-   * hosted under different instance domains per customer. The stable part is
-   * the path (the UX Framework route for the opportunity table). */
+  /* Authoritative runtime gate. It checks the path only: Chrome runs the
+   * extension, and shows it tab addresses, just on the hosts in the manifest. */
   function parse(url) {
     if (typeof url !== 'string' || !url) return null;
     try { return new URL(url); } catch { return null; }

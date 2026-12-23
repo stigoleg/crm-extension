@@ -1,6 +1,6 @@
 (function () {
   'use strict';
-  const { storage, discoveryStore, fieldRegistry } = self.SNCRM;
+  const { storage, discoveryStore, fieldRegistry, fieldLayout } = self.SNCRM;
   const { STATIC_FIELDS, byKey, staticByKey, isDetectedKey } = fieldRegistry;
 
   const $ = (id) => document.getElementById(id);
@@ -53,56 +53,11 @@
     return patch;
   }
 
-  function selectedDetectedFieldKeys() {
-    return (current && Array.isArray(current.selectedFields) ? current.selectedFields : [])
-      .filter((key) => fieldRegistry.isDetectedKey(key));
-  }
-
-  function withSelectedDetectedFallbacks(fields) {
-    const out = Array.isArray(fields) ? fields.slice() : [];
-    const existing = new Set(out.map((field) => field && field.key).filter(Boolean));
-    for (const key of selectedDetectedFieldKeys()) {
-      if (existing.has(key)) continue;
-      out.push(fieldRegistry.createDetectedField({
-        key,
-        serviceNowName: fieldRegistry.serviceNowNameFromDetectedKey(key)
-      }));
-    }
-    return out;
-  }
-
   function applyDiscoveredFields(fields) {
     discoveredFields = Array.isArray(fields) ? fields.slice() : [];
-    fieldRegistry.refreshDiscoveredFields(withSelectedDetectedFallbacks(discoveredFields));
-  }
-
-  function detectedFieldMigrationPatch() {
-    if (!current || !Array.isArray(current.fieldLayout)) return null;
-    const nextFieldLayout = [];
-    const seen = new Set();
-    for (const item of current.fieldLayout) {
-      if (!item || item.type !== 'field') {
-        if (item) nextFieldLayout.push(item);
-        continue;
-      }
-      const canonicalKey = fieldRegistry.canonicalKey(item.key);
-      if (!canonicalKey || seen.has(canonicalKey)) continue;
-      seen.add(canonicalKey);
-      nextFieldLayout.push(canonicalKey === item.key ? item : { ...item, key: canonicalKey });
-    }
-    const nextSelectedFields = nextFieldLayout
-      .filter((item) => item && item.type === 'field' && typeof item.key === 'string')
-      .map((item) => item.key);
-    if (
-      JSON.stringify(nextFieldLayout) === JSON.stringify(current.fieldLayout) &&
-      JSON.stringify(nextSelectedFields) === JSON.stringify(current.selectedFields || [])
-    ) {
-      return null;
-    }
-    return {
-      fieldLayout: nextFieldLayout,
-      selectedFields: nextSelectedFields
-    };
+    fieldRegistry.refreshDiscoveredFields(
+      fieldLayout.withSelectedDetected(discoveredFields, current && current.selectedFields, fieldRegistry)
+    );
   }
 
   function markDirty() {
@@ -141,10 +96,7 @@
   }
 
   function syncSelectedFieldsFromLayout() {
-    const seen = new Set();
-    current.selectedFields = (current.fieldLayout || [])
-      .filter((item) => item && item.type === 'field' && typeof item.key === 'string' && !seen.has(item.key) && seen.add(item.key))
-      .map((item) => item.key);
+    current.selectedFields = fieldLayout.keysOf(current.fieldLayout);
   }
 
   function ensureLayoutState() {
@@ -758,7 +710,7 @@
   Promise.all([storage.get(), discoveryStore.get()]).then(async ([nextSettings, nextFields]) => {
     current = nextSettings;
     applyDiscoveredFields(nextFields);
-    const migrationPatch = detectedFieldMigrationPatch();
+    const migrationPatch = fieldLayout.migrationPatch(current, fieldRegistry);
     if (migrationPatch) {
       current = await storage.set(migrationPatch);
       applyDiscoveredFields(discoveredFields);

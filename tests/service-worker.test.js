@@ -61,8 +61,6 @@ function makeChrome(overrides = {}) {
   const tabsOnRemoved = createEvent();
   const runtimeOnInstalled = createEvent();
   const runtimeOnMessage = createEvent();
-  const historyStateUpdated = createEvent();
-  const committed = createEvent();
 
   const chrome = {
     action: {
@@ -102,10 +100,6 @@ function makeChrome(overrides = {}) {
     scripting: {
       async insertCSS() {},
       async executeScript() {}
-    },
-    webNavigation: {
-      onCommitted: committed,
-      onHistoryStateUpdated: historyStateUpdated
     }
   };
 
@@ -113,9 +107,6 @@ function makeChrome(overrides = {}) {
   Object.assign(chrome.tabs, overrides.tabs || {});
   Object.assign(chrome.runtime, overrides.runtime || {});
   Object.assign(chrome.scripting, overrides.scripting || {});
-  if (overrides.webNavigation) {
-    Object.assign(chrome.webNavigation, overrides.webNavigation);
-  }
 
   return {
     chrome,
@@ -124,9 +115,7 @@ function makeChrome(overrides = {}) {
       tabsOnActivated,
       tabsOnRemoved,
       runtimeOnInstalled,
-      runtimeOnMessage,
-      historyStateUpdated,
-      committed
+      runtimeOnMessage
     }
   };
 }
@@ -175,7 +164,7 @@ function loadServiceWorker(chrome) {
 async function run() {
   console.log('service worker activation fallback');
 
-  test('history-state navigation into a supported opportunity injects the fallback content script once', async () => {
+  test('opening an opportunity without a page load injects the fallback content script once', async () => {
     const insertCssCalls = [];
     const executeCalls = [];
     const { chrome, events } = makeChrome({
@@ -195,14 +184,13 @@ async function run() {
     });
 
     loadServiceWorker(chrome);
-    const [listener] = events.historyStateUpdated.listeners;
-    assert(listener, 'expected the worker to register a history-state listener');
+    const [listener] = events.tabsOnUpdated.listeners;
+    assert(listener, 'expected the worker to register a tab-update listener');
 
-    listener({
-      tabId: 17,
-      frameId: 0,
-      url: 'https://thehub.soprasteria.com/x/ssasi/crm/record/x_ssasi_crm_opportunity/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
-    });
+    // What Chrome reports for the page's own pushState.
+    const url = 'https://thehub.soprasteria.com/x/ssasi/crm/record/x_ssasi_crm_opportunity/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    listener(17, { status: 'loading', url }, { id: 17, status: 'loading', url });
+    listener(17, { status: 'complete' }, { id: 17, status: 'complete', url });
     await flush();
     await flush();
 
@@ -253,93 +241,54 @@ async function run() {
     assertEqual(executeCalls, 0, 'expected no fallback injection when the content script already responds');
   });
 
-  test('confirmed tabs skip repeat complete-event status probes on the same document', async () => {
-    let sendMessageCalls = 0;
+  test('a tab whose document was replaced is checked again and injected', async () => {
+    // A remembered "already there" would be wrong for the second document.
+    const answers = [{ ok: true, state: 'mounted' }, undefined];
+    const executed = [];
     const { chrome, events } = makeChrome({
       tabs: {
         async sendMessage() {
-          sendMessageCalls++;
-          return { ok: true, state: 'mounted' };
+          return answers.shift();
         }
       },
       scripting: {
-        async insertCSS() {
-          throw new Error('should not inject CSS when the content script is already confirmed');
-        },
-        async executeScript() {
-          throw new Error('should not inject JS when the content script is already confirmed');
+        async executeScript(details) {
+          executed.push(details.target.tabId);
         }
       }
     });
 
     loadServiceWorker(chrome);
     const [listener] = events.tabsOnUpdated.listeners;
-    assert(listener, 'expected the worker to register a tab-update listener');
-
     const tab = {
-      id: 21,
-      status: 'complete',
-      url: 'https://thehub.soprasteria.com/x/ssasi/crm/record/x_ssasi_crm_opportunity/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
-    };
-    listener(21, { status: 'complete' }, tab);
-    await flush();
-    await flush();
-
-    listener(21, { status: 'complete' }, tab);
-    await flush();
-    await flush();
-
-    assertEqual(sendMessageCalls, 1, 'expected the worker to cache confirmed content-script tabs');
-  });
-
-  test('top-level committed navigations clear the confirmed-tab cache for the next document', async () => {
-    let sendMessageCalls = 0;
-    const { chrome, events } = makeChrome({
-      tabs: {
-        async sendMessage() {
-          sendMessageCalls++;
-          return { ok: true, state: 'mounted' };
-        }
-      },
-      scripting: {
-        async insertCSS() {
-          throw new Error('should not inject CSS when the content script responds');
-        },
-        async executeScript() {
-          throw new Error('should not inject JS when the content script responds');
-        }
-      }
-    });
-
-    loadServiceWorker(chrome);
-    const [updatedListener] = events.tabsOnUpdated.listeners;
-    const [committedListener] = events.committed.listeners;
-    assert(updatedListener, 'expected the worker to register a tab-update listener');
-    assert(committedListener, 'expected the worker to register a committed-navigation listener');
-
-    updatedListener(9, { status: 'complete' }, {
       id: 9,
       status: 'complete',
       url: 'https://thehub.soprasteria.com/x/ssasi/crm/record/x_ssasi_crm_opportunity/cccccccccccccccccccccccccccccccc'
-    });
+    };
+    listener(9, { status: 'complete' }, tab);
     await flush();
     await flush();
+    assertEqual(executed.length, 0, 'expected no injection while the page answers');
 
-    committedListener({
-      tabId: 9,
-      frameId: 0,
-      url: 'https://thehub.soprasteria.com/x/ssasi/crm/record/x_ssasi_crm_opportunity/dddddddddddddddddddddddddddddddd'
-    });
-
-    updatedListener(9, { status: 'complete' }, {
-      id: 9,
-      status: 'complete',
-      url: 'https://thehub.soprasteria.com/x/ssasi/crm/record/x_ssasi_crm_opportunity/dddddddddddddddddddddddddddddddd'
-    });
+    listener(9, { status: 'complete' }, tab);
     await flush();
     await flush();
+    assertEqual(executed.join(), '9', 'expected the new document to get the content script');
+  });
 
-    assertEqual(sendMessageCalls, 2, 'expected committed navigations to force a fresh content-script probe');
+  test('leaving the CRM clears the badge even though the new address is hidden', async () => {
+    const badges = [];
+    const { chrome, events } = makeChrome({
+      action: { setBadgeText: ({ text }) => badges.push(text) }
+    });
+
+    loadServiceWorker(chrome);
+    const [listener] = events.tabsOnUpdated.listeners;
+    const url = 'https://thehub.soprasteria.com/x/ssasi/crm/record/x_ssasi_crm_opportunity/dddddddddddddddddddddddddddddddd';
+    listener(4, { status: 'loading', url }, { id: 4, status: 'loading', url });
+    listener(4, { status: 'loading' }, { id: 4, status: 'loading' });
+
+    assertEqual(JSON.stringify(badges), JSON.stringify(['ON', '']), 'expected the badge to follow the tab');
   });
 
   test('installing or updating injects into opportunity tabs that are already open', async () => {

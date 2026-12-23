@@ -11,15 +11,12 @@
   const NS = (root.SNCRM = root.SNCRM || {});
 
   NS.constants = Object.freeze({
-    /* Path-based gate. ServiceNow CRM instances live at different hosts
-     * (alfred.service-now.com, thehub.soprasteria.com, customer-instance, …)
-     * but the UX Framework route is identical on every instance. The manifest
-     * uses `https://*\/x/ssasi/crm/record/x_ssasi_crm_opportunity/*` and the
-     * runtime rule below enforces the exact path prefix. */
+    /* The manifest decides which hosts the extension may run on. Every host
+     * serves opportunities on the same UX Framework route, so the runtime only
+     * checks this path. */
     SUPPORTED_PATH_PREFIX: '/x/ssasi/crm/record/x_ssasi_crm_opportunity/',
     SUPPORTED_SCHEMES: ['https:'],
     PANEL_ID: 'sncrm-overview-panel',
-    STYLE_ID: 'sncrm-overview-styles',
     STORAGE_KEY: 'sncrm.settings.v1',
     DISCOVERY_STORAGE_KEY: 'sncrm.discovery.v1',
     SETTINGS_VERSION: 1,
@@ -31,7 +28,6 @@
     NAV_POLL_MS: 500,
     MSG: {
       GET_STATUS: 'sncrm/get-status',
-      STATUS_CHANGED: 'sncrm/status-changed',
       REFRESH: 'sncrm/refresh',
       OPEN_OPTIONS: 'sncrm/open-options'
     }
@@ -66,9 +62,8 @@
   const NS = (root.SNCRM = root.SNCRM || {});
   const { SUPPORTED_PATH_PREFIX, SUPPORTED_SCHEMES } = NS.constants;
 
-  /* Authoritative runtime gate. Host-agnostic because ServiceNow CRM is
-   * hosted under different instance domains per customer. The stable part is
-   * the path (the UX Framework route for the opportunity table). */
+  /* Authoritative runtime gate. It checks the path only: Chrome runs the
+   * extension, and shows it tab addresses, just on the hosts in the manifest. */
   function parse(url) {
     if (typeof url !== 'string' || !url) return null;
     try { return new URL(url); } catch { return null; }
@@ -140,63 +135,58 @@
   NS.schedule = { whenIdleAfter };
 })(typeof self !== 'undefined' ? self : globalThis);
 
-/* src/shared/storage.js */
+/* src/shared/dom.js */
+/* DOM helpers shared by everything that reads the ServiceNow page. */
 (function (root) {
   'use strict';
   const NS = (root.SNCRM = root.SNCRM || {});
-  const { STORAGE_KEY, SETTINGS_VERSION } = NS.constants;
-  const log = NS.log.make('storage');
-  const DEFAULT_COLUMNS = 3;
-  const MAX_LAYOUT_COLUMNS = 4;
-  const FULL_SPAN_KEYS = new Set(['description', 'next_step', 'apps_comments']);
 
-  const DEFAULT_FIELDS = [
-    'account',
-    'opportunity_name',
-    'stage',
-    'due_date',
-    'close_date',
-    'bid_room',
-    'apps_status',
-    'apps_client_developer',
-    'apps_community',
-    'apps_opportunity_manager',
-    'apps_opportunity_team',
-    'description',
-    'next_step'
-  ];
-
-  function normalizeSpan(span, fallback) {
-    const value = Number.isFinite(span) ? Math.round(span) : fallback;
-    return Math.max(1, Math.min(MAX_LAYOUT_COLUMNS, value || 1));
+  /* The parent element, stepping out of a shadow root to its host. */
+  function parentElementOrHost(node) {
+    if (!node) return null;
+    if (node.parentElement) return node.parentElement;
+    const rootNode = node.getRootNode && node.getRootNode();
+    return rootNode && rootNode.host instanceof Element ? rootNode.host : null;
   }
 
-  function defaultSpanForKey(key, columns) {
-    return FULL_SPAN_KEYS.has(key) ? columns : 1;
+  /* Visible text on one line, with no-break spaces treated as spaces. */
+  function textOf(el) {
+    if (!el) return '';
+    return (el.innerText || el.textContent || '').replace(/[\u00A0\s]+/g, ' ').trim();
   }
 
-  function fieldLayoutFromKeys(keys, columns) {
-    return (keys || []).map((key) => ({
-      type: 'field',
-      key,
-      span: defaultSpanForKey(key, columns)
-    }));
+  NS.dom = { parentElementOrHost, textOf };
+})(typeof self !== 'undefined' ? self : globalThis);
+
+/* src/shared/extension-context.js */
+/* A content script outlives its extension: after a reload or update the old
+ * copy keeps running until the new one takes over, but every browser API it
+ * calls fails. That is expected and must not show up as an error. */
+(function (root) {
+  'use strict';
+  const NS = (root.SNCRM = root.SNCRM || {});
+
+  function isInvalidated(error) {
+    if (typeof chrome === 'undefined' || !chrome.storage) return true;
+    return /Extension context invalidated/i.test(String((error && error.message) || error || ''));
   }
 
-  function selectedFieldsFromLayout(layout) {
-    const out = [];
-    const seen = new Set();
-    for (const item of layout || []) {
-      if (!item || item.type !== 'field' || typeof item.key !== 'string' || seen.has(item.key)) continue;
-      seen.add(item.key);
-      out.push(item.key);
-    }
-    return out;
-  }
+  NS.extensionContext = { isInvalidated };
+})(typeof self !== 'undefined' ? self : globalThis);
+
+/* src/shared/field-layout.js */
+/* The arrangement of fields in the panel: a list of
+ *   { type: 'field', key, span }  and  { type: 'empty', id, span: 1 }.
+ * Pure functions, used by storage, the settings page and the content script. */
+(function (root) {
+  'use strict';
+  const NS = (root.SNCRM = root.SNCRM || {});
+  const MAX_COLUMNS = 4;
+  const FULL_WIDTH_KEYS = new Set(['description', 'next_step', 'apps_comments']);
 
   /* Backwards-compatibility: the first registry used camelCase keys. Map old
    * selections to their current canonical column names so user settings
-   * survive the upgrade. Unknown legacy keys are silently dropped. */
+   * survive the upgrade. */
   const LEGACY_KEY_MAP = Object.freeze({
     name: 'opportunity_name',
     dueDate: 'due_date',
@@ -215,6 +205,135 @@
     createdOn: 'sys_created_on',
     updatedOn: 'sys_updated_on'
   });
+
+  function normalizeSpan(span, fallback) {
+    const value = Number.isFinite(span) ? Math.round(span) : fallback;
+    return Math.max(1, Math.min(MAX_COLUMNS, value || 1));
+  }
+
+  function defaultSpan(key, columns) {
+    return FULL_WIDTH_KEYS.has(key) ? columns : 1;
+  }
+
+  function normalizeKeys(keys) {
+    return Array.from(new Set(
+      (keys || []).filter((k) => typeof k === 'string').map((k) => LEGACY_KEY_MAP[k] || k)
+    ));
+  }
+
+  function fromKeys(keys, columns) {
+    return (keys || []).map((key) => ({ type: 'field', key, span: defaultSpan(key, columns) }));
+  }
+
+  /* The field keys of a layout, in order and without repeats. */
+  function keysOf(layout) {
+    return Array.from(new Set(
+      (layout || [])
+        .filter((item) => item && item.type === 'field' && typeof item.key === 'string')
+        .map((item) => item.key)
+    ));
+  }
+
+  /* Accept stored data of any age and return a well-formed layout. */
+  function normalize(items, columns) {
+    const out = [];
+    const seen = new Set();
+    let emptyIndex = 0;
+    for (const raw of items || []) {
+      if (!raw) continue;
+      const item = typeof raw === 'string' ? { key: raw } : raw;
+      if (item.type === 'empty') {
+        out.push({
+          type: 'empty',
+          id: typeof item.id === 'string' && item.id ? item.id : `empty-${emptyIndex++}`,
+          span: 1
+        });
+        continue;
+      }
+      const key = typeof item.key === 'string' ? (LEGACY_KEY_MAP[item.key] || item.key) : '';
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      out.push({ type: 'field', key, span: normalizeSpan(item.span, defaultSpan(key, columns)) });
+    }
+    return out;
+  }
+
+  /* Fields found on the page start out as `detected:<name>`. Once the static
+   * registry learns a field, layouts must follow it to its permanent key.
+   * Returns the settings to save, or null when nothing changes. */
+  function migrationPatch(settings, registry) {
+    if (!settings || !Array.isArray(settings.fieldLayout)) return null;
+    const seen = new Set();
+    const fieldLayout = [];
+    for (const item of settings.fieldLayout) {
+      if (!item) continue;
+      if (item.type !== 'field') {
+        fieldLayout.push(item);
+        continue;
+      }
+      const key = registry.canonicalKey(item.key);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      fieldLayout.push(key === item.key ? item : { ...item, key });
+    }
+    const selectedFields = keysOf(fieldLayout);
+    const unchanged =
+      JSON.stringify(fieldLayout) === JSON.stringify(settings.fieldLayout) &&
+      JSON.stringify(selectedFields) === JSON.stringify(settings.selectedFields || []);
+    return unchanged ? null : { fieldLayout, selectedFields };
+  }
+
+  /* Selected detected fields must stay known even when this computer has not
+   * seen them on a page yet: settings sync between computers, discoveries
+   * do not. */
+  function withSelectedDetected(fields, selectedKeys, registry) {
+    const out = Array.isArray(fields) ? fields.slice() : [];
+    const known = new Set(out.map((field) => field && field.key));
+    for (const key of selectedKeys || []) {
+      if (!registry.isDetectedKey(key) || known.has(key)) continue;
+      out.push(registry.createDetectedField({
+        key,
+        serviceNowName: registry.serviceNowNameFromDetectedKey(key)
+      }));
+    }
+    return out;
+  }
+
+  NS.fieldLayout = {
+    MAX_COLUMNS,
+    fromKeys,
+    keysOf,
+    migrationPatch,
+    normalize,
+    normalizeKeys,
+    withSelectedDetected
+  };
+})(typeof self !== 'undefined' ? self : globalThis);
+
+/* src/shared/storage.js */
+(function (root) {
+  'use strict';
+  const NS = (root.SNCRM = root.SNCRM || {});
+  const { STORAGE_KEY, SETTINGS_VERSION } = NS.constants;
+  const log = NS.log.make('storage');
+  const DEFAULT_COLUMNS = 3;
+  const { extensionContext, fieldLayout } = NS;
+
+  const DEFAULT_FIELDS = [
+    'account',
+    'opportunity_name',
+    'stage',
+    'due_date',
+    'close_date',
+    'bid_room',
+    'apps_status',
+    'apps_client_developer',
+    'apps_community',
+    'apps_opportunity_manager',
+    'apps_opportunity_team',
+    'description',
+    'next_step'
+  ];
 
   const DEFAULTS = Object.freeze({
     version: SETTINGS_VERSION,
@@ -240,7 +359,7 @@
     /* If true, the Description block grows to fit its content (no internal
      * scrollbar). The panel scrollbar takes over for very long content. */
     descriptionAutoHeight: true,
-    fieldLayout: fieldLayoutFromKeys(DEFAULT_FIELDS, DEFAULT_COLUMNS),
+    fieldLayout: fieldLayout.fromKeys(DEFAULT_FIELDS, DEFAULT_COLUMNS),
     selectedFields: DEFAULT_FIELDS.slice()
   });
   const SETTING_KEYS = Object.freeze(
@@ -253,64 +372,6 @@
   let extensionContextInvalidated = false;
 
   function clone(v) { return JSON.parse(JSON.stringify(v)); }
-
-  function isExtensionContextInvalidatedError(error) {
-    const message = error && typeof error.message === 'string'
-      ? error.message
-      : String(error || '');
-    return /Extension context invalidated/i.test(message);
-  }
-
-  function normalizeFieldKeys(keys) {
-    const migrated = (keys || [])
-      .filter((k) => typeof k === 'string')
-      .map((k) => LEGACY_KEY_MAP[k] || k);
-    const seen = new Set();
-    const deduped = [];
-    for (const k of migrated) {
-      if (seen.has(k)) continue;
-      seen.add(k);
-      deduped.push(k);
-    }
-    return deduped;
-  }
-
-  function normalizeFieldLayout(items, columns) {
-    const out = [];
-    const seenFields = new Set();
-    let emptyIndex = 0;
-    for (const item of items || []) {
-      if (!item) continue;
-      if (typeof item === 'string') {
-        const key = LEGACY_KEY_MAP[item] || item;
-        if (seenFields.has(key)) continue;
-        seenFields.add(key);
-        out.push({
-          type: 'field',
-          key,
-          span: defaultSpanForKey(key, columns)
-        });
-        continue;
-      }
-      if (item.type === 'empty') {
-        out.push({
-          type: 'empty',
-          id: typeof item.id === 'string' && item.id ? item.id : `empty-${emptyIndex++}`,
-          span: 1
-        });
-        continue;
-      }
-      const key = typeof item.key === 'string' ? (LEGACY_KEY_MAP[item.key] || item.key) : '';
-      if (!key || seenFields.has(key)) continue;
-      seenFields.add(key);
-      out.push({
-        type: 'field',
-        key,
-        span: normalizeSpan(item.span, defaultSpanForKey(key, columns))
-      });
-    }
-    return out;
-  }
 
   /* Shape-validate persisted settings. Unknown fields are dropped. Missing
    * fields fall back to defaults. Returning a fresh object keeps callers free
@@ -343,14 +404,14 @@
     const hasFieldLayout = Array.isArray(raw.fieldLayout);
     const hasSelectedFields = Array.isArray(raw.selectedFields);
     if (hasFieldLayout) {
-      out.fieldLayout = normalizeFieldLayout(raw.fieldLayout, out.columns);
+      out.fieldLayout = fieldLayout.normalize(raw.fieldLayout, out.columns);
     } else if (hasSelectedFields) {
-      out.fieldLayout = fieldLayoutFromKeys(normalizeFieldKeys(raw.selectedFields), out.columns);
+      out.fieldLayout = fieldLayout.fromKeys(fieldLayout.normalizeKeys(raw.selectedFields), out.columns);
     }
     if (!hasFieldLayout && !hasSelectedFields) {
-      out.fieldLayout = fieldLayoutFromKeys(DEFAULT_FIELDS, out.columns);
+      out.fieldLayout = fieldLayout.fromKeys(DEFAULT_FIELDS, out.columns);
     }
-    out.selectedFields = selectedFieldsFromLayout(out.fieldLayout);
+    out.selectedFields = fieldLayout.keysOf(out.fieldLayout);
     out.version = SETTINGS_VERSION;
     return out;
   }
@@ -377,7 +438,7 @@
       const res = await chrome.storage.sync.get([STORAGE_KEY, ...Object.values(STORAGE_ITEM_KEYS)]);
       return normalize(readRawSettings(res));
     } catch (e) {
-      if (isExtensionContextInvalidatedError(e)) {
+      if (extensionContext.isInvalidated(e)) {
         extensionContextInvalidated = true;
         log.debug('extension context invalidated during read; using defaults');
         return clone(DEFAULTS);
@@ -391,7 +452,7 @@
     const current = await get();
     const nextPatch = { ...patch };
     if (!Object.prototype.hasOwnProperty.call(nextPatch, 'fieldLayout') && Array.isArray(nextPatch.selectedFields)) {
-      nextPatch.fieldLayout = fieldLayoutFromKeys(normalizeFieldKeys(nextPatch.selectedFields), current.columns);
+      nextPatch.fieldLayout = fieldLayout.fromKeys(fieldLayout.normalizeKeys(nextPatch.selectedFields), current.columns);
     }
     const next = normalize({ ...current, ...nextPatch });
     const entries = {};
@@ -409,7 +470,7 @@
       log.debug('saved', merged);
       return merged;
     } catch (e) {
-      if (isExtensionContextInvalidatedError(e)) {
+      if (extensionContext.isInvalidated(e)) {
         extensionContextInvalidated = true;
         log.debug('extension context invalidated during write; skipping persist');
         return next;
@@ -592,7 +653,8 @@
       const stored = await chrome.storage.local.get(DISCOVERY_STORAGE_KEY);
       return normalizeFields(stored[DISCOVERY_STORAGE_KEY]);
     } catch (error) {
-      log.error('read failed, using empty discovery list', error);
+      if (NS.extensionContext.isInvalidated(error)) log.debug('extension reloaded during read');
+      else log.error('read failed, using empty discovery list', error);
       return [];
     }
   }
@@ -604,6 +666,10 @@
         [DISCOVERY_STORAGE_KEY]: clone(normalized)
       });
     } catch (error) {
+      if (NS.extensionContext.isInvalidated(error)) {
+        log.debug('extension reloaded during write; skipping');
+        return normalized;
+      }
       log.error('write failed', error);
       throw error;
     }
@@ -1513,6 +1579,7 @@
   'use strict';
   const NS = (root.SNCRM = root.SNCRM || {});
   const log = NS.log.make('extract');
+  const { parentElementOrHost, textOf } = NS.dom;
   const {
     byKey,
     findByLabel,
@@ -1605,13 +1672,6 @@
     return results;
   }
 
-  function parentElementOrHost(node) {
-    if (!node) return null;
-    if (node.parentElement) return node.parentElement;
-    const rootNode = node.getRootNode && node.getRootNode();
-    return rootNode && rootNode.host instanceof Element ? rootNode.host : null;
-  }
-
   function ancestorElements(node, stopEl) {
     const out = [];
     let cur = node instanceof Element ? node : parentElementOrHost(node);
@@ -1621,12 +1681,6 @@
       cur = parentElementOrHost(cur);
     }
     return out;
-  }
-
-  function textOf(el) {
-    if (!el) return '';
-    const t = (el.innerText || el.textContent || '').replace(NBSP_RE, ' ');
-    return t.replace(WHITESPACE_RE, ' ').trim();
   }
 
   function matchesSelector(el, selector) {
@@ -2626,6 +2680,7 @@
   'use strict';
   const NS = (root.SNCRM = root.SNCRM || {});
   const log = NS.log.make('desc');
+  const { parentElementOrHost, textOf } = NS.dom;
   const storage = NS.storage;
   const FIELD_CLASS = 'sncrm-original-description-field';
   const FLOW_CLASS = 'sncrm-original-description-flow';
@@ -2688,19 +2743,6 @@
   let dragState = null;
   let dragFrameHandle = null;
   let pendingDragHeight = null;
-
-  function parentElementOrHost(node) {
-    if (!node) return null;
-    if (node.parentElement) return node.parentElement;
-    const rootNode = node.getRootNode && node.getRootNode();
-    return rootNode && rootNode.host instanceof Element ? rootNode.host : null;
-  }
-
-  function textOf(el) {
-    if (!el) return '';
-    const t = (el.innerText || el.textContent || '').replace(/\u00A0/g, ' ');
-    return t.replace(/\s+/g, ' ').trim();
-  }
 
   function matchesEditor(node) {
     if (!node || !(node instanceof Element)) return false;
@@ -4379,98 +4421,57 @@
   const log = NS.log.make('nav');
   const { NAV_POLL_MS } = NS.constants;
   const NAV_POLL_WINDOW_MS = Math.max(NAV_POLL_MS * 4, 2000);
-  const HISTORY_PATCH_MARKER = Symbol('sncrm.navigation.historyPatch');
 
   /* Watch for URL changes in a SPA.
-   *  - Prefer the Navigation API when available.
-   *  - Patch pushState/replaceState, which the SN router uses.
-   *  - Listen for popstate/hashchange for back/forward and fragment hops.
-   *  - Poll only in a short fallback window after an explicit navigation
-   *    signal so we catch delayed URL commits without a permanent timer.
-   *
-   * Patching history on window is safe: we call the originals before firing
-   * the listener so we do not change navigation semantics for the page. */
+   *  - The Navigation API reports the page's own pushState/replaceState calls.
+   *    Wrapping those functions would not work: content scripts run in an
+   *    isolated world and never see the page call them.
+   *  - popstate/hashchange cover back/forward and fragment hops.
+   *  - After any signal, poll for a short while to catch a URL that is
+   *    committed late. There is no permanent timer. */
   function start(onChange) {
     let lastUrl = location.href;
     let pollInterval = null;
     let pollWindowTimer = null;
 
-    const emit = (source, nextUrl = location.href) => {
-      const now = String(nextUrl || location.href);
-      if (now !== lastUrl) {
-        const prev = lastUrl;
-        lastUrl = now;
-        log.debug(`url change via ${source}`, { prev, now });
-        try { onChange(now, prev); } catch (e) { log.error('onChange threw', e); }
-      }
+    const emit = (source) => {
+      const now = location.href;
+      if (now === lastUrl) return;
+      const prev = lastUrl;
+      lastUrl = now;
+      log.debug(`url change via ${source}`, { prev, now });
+      try { onChange(now, prev); } catch (e) { log.error('onChange threw', e); }
     };
     const stopPollWindow = () => {
-      if (pollInterval != null) {
-        clearInterval(pollInterval);
-        pollInterval = null;
-      }
-      if (pollWindowTimer != null) {
-        clearTimeout(pollWindowTimer);
-        pollWindowTimer = null;
-      }
+      clearInterval(pollInterval);
+      clearTimeout(pollWindowTimer);
+      pollInterval = null;
+      pollWindowTimer = null;
     };
     const armPollWindow = () => {
       if (pollInterval == null) {
         pollInterval = setInterval(() => emit('poll'), NAV_POLL_MS);
       }
-      if (pollWindowTimer != null) clearTimeout(pollWindowTimer);
+      clearTimeout(pollWindowTimer);
       pollWindowTimer = setTimeout(stopPollWindow, NAV_POLL_WINDOW_MS);
     };
-    const emitAndArmPoll = (source, nextUrl) => {
-      emit(source, nextUrl);
-      armPollWindow();
-    };
-
-    const origPush = history.pushState;
-    const origReplace = history.replaceState;
-    const patchedPush = function patchedPush() {
-      const r = origPush.apply(this, arguments);
-      emitAndArmPoll('pushState');
-      return r;
-    };
-    patchedPush[HISTORY_PATCH_MARKER] = true;
-    history.pushState = patchedPush;
-    const patchedReplace = function patchedReplace() {
-      const r = origReplace.apply(this, arguments);
-      emitAndArmPoll('replaceState');
-      return r;
-    };
-    patchedReplace[HISTORY_PATCH_MARKER] = true;
-    history.replaceState = patchedReplace;
 
     const onNavigate = () => {
       armPollWindow();
+      // The event fires before the URL is committed.
       setTimeout(() => emit('navigate'), 0);
     };
-    const onPop = () => emitAndArmPoll('popstate');
-    const onHashChange = () => emitAndArmPoll('hashchange');
+    const onPop = () => { emit('popstate'); armPollWindow(); };
+    const onHashChange = () => { emit('hashchange'); armPollWindow(); };
     window.addEventListener('popstate', onPop);
     window.addEventListener('hashchange', onHashChange);
-    if (window.navigation && typeof window.navigation.addEventListener === 'function') {
-      window.navigation.addEventListener('navigate', onNavigate);
-    }
+    if (window.navigation) window.navigation.addEventListener('navigate', onNavigate);
 
     return function stop() {
       stopPollWindow();
       window.removeEventListener('popstate', onPop);
       window.removeEventListener('hashchange', onHashChange);
-      if (window.navigation && typeof window.navigation.removeEventListener === 'function') {
-        window.navigation.removeEventListener('navigate', onNavigate);
-      }
-      // Only restore if our wrapper is still the active one. A newer content
-      // script instance (or another extension) may have patched history after
-      // we started, and stop() must not clobber that newer wrapper.
-      if (history.pushState === patchedPush && history.pushState[HISTORY_PATCH_MARKER]) {
-        history.pushState = origPush;
-      }
-      if (history.replaceState === patchedReplace && history.replaceState[HISTORY_PATCH_MARKER]) {
-        history.replaceState = origReplace;
-      }
+      if (window.navigation) window.navigation.removeEventListener('navigate', onNavigate);
     };
   }
 
@@ -4499,6 +4500,7 @@
   const COMPLETION_POLL_MAX_MS = Math.max(HYDRATION_POLL_MS, 5000);
   const { isSupportedUrl, extractRecordId } = NS.url;
   const { whenIdleAfter } = NS.schedule;
+  const { fieldLayout } = NS;
   const storage = NS.storage;
   const discoveryStore = NS.discoveryStore || {
     async get() { return []; },
@@ -4645,22 +4647,11 @@
     return selected.filter((key) => fieldRegistry.isDetectedKey(key));
   }
 
-  function withSelectedDetectedFallbacks(fields) {
-    const out = Array.isArray(fields) ? fields.slice() : [];
-    const existing = new Set(out.map((field) => field && field.key).filter(Boolean));
-    for (const key of selectedDetectedFieldKeys()) {
-      if (existing.has(key)) continue;
-      out.push(fieldRegistry.createDetectedField({
-        key,
-        serviceNowName: fieldRegistry.serviceNowNameFromDetectedKey(key)
-      }));
-    }
-    return out;
-  }
-
   function applyDiscoveredFields(fields) {
     discoveryFields = Array.isArray(fields) ? fields.slice() : [];
-    fieldRegistry.refreshDiscoveredFields(withSelectedDetectedFallbacks(discoveryFields));
+    fieldRegistry.refreshDiscoveredFields(
+      fieldLayout.withSelectedDetected(discoveryFields, settings && settings.selectedFields, fieldRegistry)
+    );
   }
 
   function selectedDetectedFieldSignature() {
@@ -4671,42 +4662,6 @@
       })
       .sort()
       .join('||');
-  }
-
-  function normalizeMigratedLayoutItems(items) {
-    const next = [];
-    const seen = new Set();
-    for (const item of items || []) {
-      if (!item || item.type !== 'field') {
-        if (item) next.push(item);
-        continue;
-      }
-      const canonicalKey = fieldRegistry.canonicalKey(item.key);
-      if (!canonicalKey || seen.has(canonicalKey)) continue;
-      seen.add(canonicalKey);
-      next.push(canonicalKey === item.key ? item : { ...item, key: canonicalKey });
-    }
-    return next;
-  }
-
-  function detectedFieldMigrationPatch(sourceSettings) {
-    if (!sourceSettings || !Array.isArray(sourceSettings.fieldLayout)) return null;
-    const nextFieldLayout = normalizeMigratedLayoutItems(sourceSettings.fieldLayout);
-    const nextSelectedFields = nextFieldLayout
-      .filter((item) => item && item.type === 'field' && typeof item.key === 'string')
-      .map((item) => item.key);
-    const prevSelectedFields = Array.isArray(sourceSettings.selectedFields)
-      ? sourceSettings.selectedFields
-      : [];
-    const prevLayoutJson = JSON.stringify(sourceSettings.fieldLayout);
-    const nextLayoutJson = JSON.stringify(nextFieldLayout);
-    const prevSelectedJson = JSON.stringify(prevSelectedFields);
-    const nextSelectedJson = JSON.stringify(nextSelectedFields);
-    if (prevLayoutJson === nextLayoutJson && prevSelectedJson === nextSelectedJson) return null;
-    return {
-      fieldLayout: nextFieldLayout,
-      selectedFields: nextSelectedFields
-    };
   }
 
   function scopeDiscoveryId(scope) {
@@ -4978,7 +4933,7 @@
     ]);
     settings = initialSettings;
     applyDiscoveredFields(initialDiscoveries);
-    const migrationPatch = detectedFieldMigrationPatch(settings);
+    const migrationPatch = fieldLayout.migrationPatch(settings, fieldRegistry);
     if (migrationPatch) {
       settings = await storage.set(migrationPatch);
       applyDiscoveredFields(discoveryFields);

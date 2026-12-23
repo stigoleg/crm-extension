@@ -13,6 +13,7 @@ const FIXTURE_URL = pathToFileURL(
 const STYLE_PATH = path.join(ROOT, 'src', 'content', 'styles.css');
 const FIELD_REGISTRY_PATH = path.join(ROOT, 'src', 'content', 'field-registry.js');
 const EXTRACTORS_PATH = path.join(ROOT, 'src', 'content', 'extractors.js');
+const DOM_HELPERS_PATH = path.join(ROOT, 'src', 'shared', 'dom.js');
 const ENHANCER_PATH = path.join(ROOT, 'src', 'content', 'original-description-enhancer.js');
 
 const bootstrapScript = `
@@ -59,6 +60,7 @@ async function withPage(browser, fn) {
     await page.addStyleTag({ path: STYLE_PATH });
     await page.addScriptTag({ content: bootstrapScript });
     await page.addScriptTag({ path: FIELD_REGISTRY_PATH });
+    await page.addScriptTag({ path: DOM_HELPERS_PATH });
     await page.addScriptTag({ path: EXTRACTORS_PATH });
     await page.addScriptTag({ path: ENHANCER_PATH });
     await fn(page);

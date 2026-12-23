@@ -19,6 +19,7 @@
   const COMPLETION_POLL_MAX_MS = Math.max(HYDRATION_POLL_MS, 5000);
   const { isSupportedUrl, extractRecordId } = NS.url;
   const { whenIdleAfter } = NS.schedule;
+  const { fieldLayout } = NS;
   const storage = NS.storage;
   const discoveryStore = NS.discoveryStore || {
     async get() { return []; },
@@ -165,22 +166,11 @@
     return selected.filter((key) => fieldRegistry.isDetectedKey(key));
   }
 
-  function withSelectedDetectedFallbacks(fields) {
-    const out = Array.isArray(fields) ? fields.slice() : [];
-    const existing = new Set(out.map((field) => field && field.key).filter(Boolean));
-    for (const key of selectedDetectedFieldKeys()) {
-      if (existing.has(key)) continue;
-      out.push(fieldRegistry.createDetectedField({
-        key,
-        serviceNowName: fieldRegistry.serviceNowNameFromDetectedKey(key)
-      }));
-    }
-    return out;
-  }
-
   function applyDiscoveredFields(fields) {
     discoveryFields = Array.isArray(fields) ? fields.slice() : [];
-    fieldRegistry.refreshDiscoveredFields(withSelectedDetectedFallbacks(discoveryFields));
+    fieldRegistry.refreshDiscoveredFields(
+      fieldLayout.withSelectedDetected(discoveryFields, settings && settings.selectedFields, fieldRegistry)
+    );
   }
 
   function selectedDetectedFieldSignature() {
@@ -191,42 +181,6 @@
       })
       .sort()
       .join('||');
-  }
-
-  function normalizeMigratedLayoutItems(items) {
-    const next = [];
-    const seen = new Set();
-    for (const item of items || []) {
-      if (!item || item.type !== 'field') {
-        if (item) next.push(item);
-        continue;
-      }
-      const canonicalKey = fieldRegistry.canonicalKey(item.key);
-      if (!canonicalKey || seen.has(canonicalKey)) continue;
-      seen.add(canonicalKey);
-      next.push(canonicalKey === item.key ? item : { ...item, key: canonicalKey });
-    }
-    return next;
-  }
-
-  function detectedFieldMigrationPatch(sourceSettings) {
-    if (!sourceSettings || !Array.isArray(sourceSettings.fieldLayout)) return null;
-    const nextFieldLayout = normalizeMigratedLayoutItems(sourceSettings.fieldLayout);
-    const nextSelectedFields = nextFieldLayout
-      .filter((item) => item && item.type === 'field' && typeof item.key === 'string')
-      .map((item) => item.key);
-    const prevSelectedFields = Array.isArray(sourceSettings.selectedFields)
-      ? sourceSettings.selectedFields
-      : [];
-    const prevLayoutJson = JSON.stringify(sourceSettings.fieldLayout);
-    const nextLayoutJson = JSON.stringify(nextFieldLayout);
-    const prevSelectedJson = JSON.stringify(prevSelectedFields);
-    const nextSelectedJson = JSON.stringify(nextSelectedFields);
-    if (prevLayoutJson === nextLayoutJson && prevSelectedJson === nextSelectedJson) return null;
-    return {
-      fieldLayout: nextFieldLayout,
-      selectedFields: nextSelectedFields
-    };
   }
 
   function scopeDiscoveryId(scope) {
@@ -498,7 +452,7 @@
     ]);
     settings = initialSettings;
     applyDiscoveredFields(initialDiscoveries);
-    const migrationPatch = detectedFieldMigrationPatch(settings);
+    const migrationPatch = fieldLayout.migrationPatch(settings, fieldRegistry);
     if (migrationPatch) {
       settings = await storage.set(migrationPatch);
       applyDiscoveredFields(discoveryFields);

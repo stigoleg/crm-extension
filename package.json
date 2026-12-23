@@ -3,9 +3,10 @@
   "private": true,
   "scripts": {
     "build:content": "node scripts/build-content-bundle.js",
+    "check:bundle": "node scripts/build-content-bundle.js --check",
     "test": "node --test tests/*.test.js",
     "test:browser": "node --test tests/browser/*.test.js",
-    "test:all": "npm test && npm run test:browser"
+    "test:all": "npm run check:bundle && npm test && npm run test:browser"
   },
   "devDependencies": {
     "jsdom": "^24.1.3",

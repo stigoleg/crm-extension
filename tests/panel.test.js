@@ -249,12 +249,25 @@ test('clearing the stored height in settings reaches an open page', async () => 
 test('moving to another record shows only the new values', async () => {
   const page = openRecord({ settings: { fieldLayout: layout('account', 'stage') } });
   await page.tick(1500);
-  page.window.history.pushState({}, '', recordUrl(RECORD_B));
+  page.goTo(recordUrl(RECORD_B));
   page.$('#record').remove();
   page.document.body.insertAdjacentHTML('beforeend', recordHtml({ account: 'Beta', stage: 'Won' }));
   await page.tick(4000);
   assert.equal(page.panel().getAttribute('data-record-id'), RECORD_B);
   assert.match(page.panel().textContent, /Beta/);
   assert.doesNotMatch(page.panel().textContent, /Acme/);
+  page.close();
+});
+
+test('a field scan interrupted by an extension reload is not reported as an error', async () => {
+  const errors = [];
+  const page = openRecord({
+    settings: { fieldLayout: layout('account') },
+    before: (window) => { window.console.error = (...args) => errors.push(args.map(String).join(' ')); }
+  });
+  const gone = async () => { throw new Error('Extension context invalidated.'); };
+  Object.assign(page.chrome.storage.local, { get: gone, set: gone });
+  await page.tick(4000);
+  assert.deepEqual(errors, []);
   page.close();
 });
