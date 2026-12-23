@@ -72,16 +72,18 @@ const MOCK = `<!doctype html><meta charset="utf-8"><title>Mock CRM</title>
   function show() {
     const m = /opportunity\\/([a-c])/.exec(location.pathname);
     main.replaceChildren();
-    if (!m) { main.innerHTML = '<crm-header></crm-header><a id="open" href="#">Harbour bid</a>'; return; }
+    if (!m) { main.innerHTML = '<a id="open" href="#">Harbour bid</a>'; return; }
     setTimeout(() => {
       const deal = DEALS[m[1]];
-      main.innerHTML = '<crm-header></crm-header><div id="record">' +
+      main.innerHTML = '<div id="record">' +
         '<span class="sn-section-header collapsable" aria-expanded="true">Opportunity Information</span>' +
         Object.entries(deal).map(([k, v]) => '<div class="sn-form-field"><label>' + k + '</label><now-record-string name="' + k + '" value="' + v + '"></now-record-string></div>').join('') +
         '<div style="height:1400px"></div>' +
         '<div class="sn-form-field"><label>Description</label><now-textarea value="Scope of work"></now-textarea></div></div>';
     }, 300);
   }
+  // One header for the whole visit, like ServiceNow's.
+  main.before(document.createElement('crm-header'));
   window.go = (url) => { history.pushState({}, '', url); show(); };
   show();
 </script>`;

@@ -4722,19 +4722,24 @@
     if (tooWide()) more.hidden = true;
   }
 
-  /* ServiceNow's search field may grow when it is used. */
+  /* ServiceNow's search field may grow when it is used, so the element that
+   * ends the free space is watched. There is one panel at a time, and so one
+   * observer. It must stop with the panel: ServiceNow's header stays, and would
+   * keep the removed panel in memory. */
+  let following = null;
+
   function followResizeOf(shell, element) {
-    if (shell.neighbour === element) return;
-    if (shell.neighbourObserver) shell.neighbourObserver.disconnect();
-    shell.neighbour = element;
-    shell.neighbourObserver = null;
+    if (following && following.shell === shell && following.element === element) return;
+    stopFollowing();
     if (!element || typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver(() => {
-      if (shell.panel.isConnected) fitBesideButtons(shell);
-      else observer.disconnect();
-    });
+    const observer = new ResizeObserver(() => fitBesideButtons(shell));
+    following = { shell, element, observer };
     observer.observe(element);
-    shell.neighbourObserver = observer;
+  }
+
+  function stopFollowing() {
+    if (following) following.observer.disconnect();
+    following = null;
   }
 
   /* A short message beside the buttons, also read out by screen readers. It
@@ -5129,6 +5134,7 @@
   }
 
   function remove() {
+    stopFollowing();
     const e = existing();
     if (e && e.parentNode) e.parentNode.removeChild(e);
     removeShiftStyle();

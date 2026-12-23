@@ -5,7 +5,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { record, useExtension } = require('./crm');
+const { CRM, record, useExtension } = require('./crm');
 
 const { captureClipboard, openPage, panelWith, worker } = useExtension(test);
 
@@ -180,4 +180,43 @@ test('only what can be seen in the bar ends the free space', async () => {
   await page.waitForTimeout(400);
   const right = await page.locator('.sncrm-beside').evaluate((el) => el.getBoundingClientRect().right);
   assert.ok(right <= 592, `ends at ${right} px, on the text`);
+});
+
+test('leaving a record stops watching the search field', async () => {
+  const page = await openPage(`${CRM}/list`);
+  await page.bringToFront();
+  // Counts the extension's live observers on the search field, in its own world.
+  await (await worker()).evaluate(async () => {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: () => {
+        const live = new Set();
+        const report = () => { document.documentElement.dataset.watching = live.size; };
+        const Native = ResizeObserver;
+        self.ResizeObserver = class extends Native {
+          observe(el, options) {
+            if (el.closest('.search')) live.add(this);
+            report();
+            super.observe(el, options);
+          }
+          disconnect() {
+            live.delete(this);
+            report();
+            super.disconnect();
+          }
+        };
+        report();
+      }
+    });
+  });
+  const watching = () => page.evaluate(() => Number(document.documentElement.dataset.watching));
+  for (const id of ['a', 'c', 'a']) {
+    await page.evaluate((url) => window.go(url), record(id));
+    await page.waitForFunction(() => document.querySelector('.sncrm-fact'));
+    assert.equal(await watching(), 1, 'one panel, one observer');
+    await page.evaluate((url) => window.go(url), `${CRM}/list`);
+    await page.waitForFunction(() => !document.getElementById('sncrm-overview-panel'));
+    assert.equal(await watching(), 0, 'the observer kept the removed panel alive');
+  }
 });
