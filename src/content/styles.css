@@ -155,6 +155,26 @@
   border-color: #1e40af;
 }
 
+/* The choice of layout matters only while the panel is open. */
+#sncrm-overview-panel .sncrm-presets {
+  max-width: 180px;
+  padding: 6px 8px;
+  background: #fff;
+  color: var(--sncrm-fg);
+  border: 1px solid var(--sncrm-border-strong);
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.2;
+  cursor: pointer;
+  pointer-events: auto;
+}
+#sncrm-overview-panel .sncrm-presets:focus-visible {
+  outline: 2px solid var(--sncrm-accent);
+  outline-offset: 2px;
+}
+#sncrm-overview-panel .sncrm-presets[hidden],
+#sncrm-overview-panel.is-collapsed .sncrm-presets { display: none; }
+
 /* Key facts while collapsed. Like the rest of the header they let clicks
  * through to the ServiceNow bar underneath. */
 #sncrm-overview-panel .sncrm-facts { display: none; }
@@ -218,6 +238,7 @@
     right: auto;
     transform: none;
   }
+  #sncrm-overview-panel .sncrm-header .sncrm-presets,
   #sncrm-overview-panel .sncrm-header .sncrm-btn:not(.sncrm-btn-toggle) {
     display: none;
   }
@@ -471,6 +492,22 @@ textarea.sncrm-original-description-editor,
   font-style: italic;
   font-weight: 400;
 }
+/* Changed since the last visit. */
+#sncrm-overview-panel .sncrm-changed {
+  min-width: 0;
+  margin-top: 4px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: #b45309;
+  font-size: 11.5px;
+  font-weight: 500;
+  letter-spacing: normal;
+  line-height: 1.35;
+  text-transform: none;
+}
+#sncrm-overview-panel .sncrm-changed::before { content: "● "; font-size: 9px; vertical-align: 1px; }
+#sncrm-overview-panel .sncrm-md-label .sncrm-changed { margin: 0 auto 0 0; }
 #sncrm-overview-panel .sncrm-date-text { font-variant-numeric: tabular-nums; }
 #sncrm-overview-panel .sncrm-num { font-variant-numeric: tabular-nums; }
 #sncrm-overview-panel .sncrm-card-value.is-tags {

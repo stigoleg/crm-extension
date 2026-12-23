@@ -13,6 +13,7 @@
     SUPPORTED_SCHEMES: ['https:'],
     PANEL_ID: 'sncrm-overview-panel',
     STORAGE_KEY: 'sncrm.settings.v1',
+    PRESET_KEY_PREFIX: 'sncrm.preset.v1.',
     DISCOVERY_STORAGE_KEY: 'sncrm.discovery.v1',
     SETTINGS_VERSION: 1,
     MOUNT_DEBOUNCE_MS: 150,

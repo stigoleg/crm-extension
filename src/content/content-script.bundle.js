@@ -18,6 +18,7 @@
     SUPPORTED_SCHEMES: ['https:'],
     PANEL_ID: 'sncrm-overview-panel',
     STORAGE_KEY: 'sncrm.settings.v1',
+    PRESET_KEY_PREFIX: 'sncrm.preset.v1.',
     DISCOVERY_STORAGE_KEY: 'sncrm.discovery.v1',
     SETTINGS_VERSION: 1,
     MOUNT_DEBOUNCE_MS: 150,
@@ -338,7 +339,7 @@
 (function (root) {
   'use strict';
   const NS = (root.SNCRM = root.SNCRM || {});
-  const { STORAGE_KEY, SETTINGS_VERSION } = NS.constants;
+  const { STORAGE_KEY, SETTINGS_VERSION, PRESET_KEY_PREFIX } = NS.constants;
   const log = NS.log.make('storage');
   const DEFAULT_COLUMNS = 3;
   const { extensionContext, fieldLayout } = NS;
@@ -385,6 +386,10 @@
     descriptionAutoHeight: true,
     /* Key facts shown beside the buttons while the panel is collapsed. */
     collapsedFields: ['stage', 'apps_status', 'due_date'],
+    /* Mark fields that changed since the last visit to a record. */
+    trackChanges: true,
+    /* The named layout that `columns` and `fieldLayout` belong to. */
+    activePreset: 'default',
     fieldLayout: fieldLayout.fromKeys(DEFAULT_FIELDS, DEFAULT_COLUMNS),
     selectedFields: DEFAULT_FIELDS.slice()
   });
@@ -427,6 +432,8 @@
     }
     if (typeof raw.panelFullHeight === 'boolean') out.panelFullHeight = raw.panelFullHeight;
     if (typeof raw.descriptionAutoHeight === 'boolean') out.descriptionAutoHeight = raw.descriptionAutoHeight;
+    if (typeof raw.trackChanges === 'boolean') out.trackChanges = raw.trackChanges;
+    if (typeof raw.activePreset === 'string' && raw.activePreset) out.activePreset = raw.activePreset;
     if (Array.isArray(raw.collapsedFields)) {
       out.collapsedFields = fieldLayout.normalizeKeys(raw.collapsedFields).slice(0, fieldLayout.MAX_KEY_FACTS);
     }
@@ -477,14 +484,16 @@
     }
   }
 
-  async function set(patch) {
+  /* Save changed settings. `alongside` holds other sync items that belong to
+   * the same change and must be saved in the same write. */
+  async function set(patch, alongside = {}) {
     const current = await get();
     const nextPatch = { ...patch };
     if (!Object.prototype.hasOwnProperty.call(nextPatch, 'fieldLayout') && Array.isArray(nextPatch.selectedFields)) {
       nextPatch.fieldLayout = fieldLayout.fromKeys(fieldLayout.normalizeKeys(nextPatch.selectedFields), current.columns);
     }
     const next = normalize({ ...current, ...nextPatch });
-    const entries = {};
+    const entries = { ...alongside };
     for (const key of SETTING_KEYS) {
       if (!Object.prototype.hasOwnProperty.call(nextPatch || {}, key)) continue;
       if (sameValue(current[key], next[key])) continue;
@@ -509,10 +518,11 @@
     }
   }
 
+  /* Called for changes to the settings and to the named layouts. */
   function onChange(listener) {
     const handler = (changes, area) => {
       if (area !== 'sync') return;
-      if (!Object.keys(changes).some((key) => STORAGE_WATCH_KEYS.has(key))) {
+      if (!Object.keys(changes).some((key) => STORAGE_WATCH_KEYS.has(key) || key.startsWith(PRESET_KEY_PREFIX))) {
         return;
       }
       get()
@@ -1659,6 +1669,399 @@
     canonicalKey,
     createDetectedField
   };
+})(typeof self !== 'undefined' ? self : globalThis);
+
+/* src/shared/presets.js */
+/* Named layouts ("presets").
+ *
+ * The settings always hold the layout in use: `fieldLayout` and `columns`.
+ * A preset is a stored copy of those two. Leaving a layout saves the copy,
+ * choosing one copies it back, so nothing that draws the panel has to know
+ * about presets.
+ *
+ * Until there is a second layout, the first exists only in the settings. Each
+ * preset has a sync item of its own, in a short form, because Chrome allows
+ * 8 KB per item: { name, order, columns, items: ['account:1', '-', …] }. */
+(function (root) {
+  'use strict';
+  const NS = (root.SNCRM = root.SNCRM || {});
+  const { PRESET_KEY_PREFIX } = NS.constants;
+  const { fieldLayout, extensionContext } = NS;
+  const log = NS.log.make('presets');
+  const MAX_PRESETS = 10;
+  const MAX_NAME_LENGTH = 40;
+  const DEFAULT_NAME = 'My layout';
+  const DEFAULT_COLUMNS = 3;
+  const EMPTY_CELL = '-';
+  const TEAMS = Object.freeze(['APPS', 'DPS', 'Advisory']);
+  const TEMPLATE_START = ['account', 'opportunity_name', 'stage', 'due_date', 'close_date', 'bid_room'];
+  const TEMPLATE_END = ['description', 'next_step'];
+
+  function compact(layout) {
+    return layout.map((item) => (item.type === 'empty' ? EMPTY_CELL : `${item.key}:${item.span}`));
+  }
+
+  function expand(items, columns) {
+    return fieldLayout.normalize(items.flatMap((item) => {
+      if (item === EMPTY_CELL) return [{ type: 'empty' }];
+      // The key itself may contain a colon: `detected:partner_focus:2`.
+      const match = typeof item === 'string' ? /^(.+):(\d+)$/.exec(item) : null;
+      if (!match) return [];
+      return [{ type: 'field', key: NS.fieldRegistry.canonicalKey(match[1]), span: Number(match[2]) }];
+    }), columns);
+  }
+
+  function cleanName(name) {
+    return String(name || '').replace(/\s+/g, ' ').trim().slice(0, MAX_NAME_LENGTH).trim();
+  }
+
+  function uniqueName(name, others) {
+    const taken = new Set(others.map((preset) => preset.name));
+    if (!taken.has(name)) return name;
+    const base = name.replace(/ \d+$/, '').slice(0, MAX_NAME_LENGTH - 3);
+    let number = 2;
+    while (taken.has(`${base} ${number}`)) number += 1;
+    return `${base} ${number}`;
+  }
+
+  function parse(id, raw) {
+    if (!raw || typeof raw.name !== 'string' || !Array.isArray(raw.items)) return null;
+    const columns = [2, 3, 4].includes(raw.columns) ? raw.columns : DEFAULT_COLUMNS;
+    return {
+      id,
+      name: cleanName(raw.name) || DEFAULT_NAME,
+      order: Number.isFinite(raw.order) ? raw.order : 0,
+      columns,
+      layout: expand(raw.items, columns)
+    };
+  }
+
+  function itemFor({ id, name, order, columns, layout }) {
+    return { [PRESET_KEY_PREFIX + id]: { name, order, columns, items: compact(layout) } };
+  }
+
+  async function readStored() {
+    try {
+      const items = await chrome.storage.sync.get(null);
+      return Object.keys(items)
+        .filter((key) => key.startsWith(PRESET_KEY_PREFIX))
+        .map((key) => parse(key.slice(PRESET_KEY_PREFIX.length), items[key]))
+        .filter(Boolean);
+    } catch (error) {
+      if (!extensionContext.isInvalidated(error)) log.error('read failed, showing one layout', error);
+      return [];
+    }
+  }
+
+  /* All layouts in order, and the one in use, which is always among them. */
+  async function list() {
+    const [settings, all] = await Promise.all([NS.storage.get(), readStored()]);
+    let active = all.find((preset) => preset.id === settings.activePreset);
+    if (!active) {
+      active = { id: settings.activePreset, name: uniqueName(DEFAULT_NAME, all), order: 0 };
+      all.push(active);
+    }
+    // The settings are newer than the stored copy.
+    active.columns = settings.columns;
+    active.layout = settings.fieldLayout;
+    all.sort((a, b) => a.order - b.order || a.name.localeCompare(b.name));
+    return { all, active };
+  }
+
+  /* Put a layout in use. `items` are saved in the same write, so no other page
+   * ever sees one without the other. */
+  function activate(preset, items) {
+    return NS.storage.set({
+      activePreset: preset.id,
+      columns: preset.columns,
+      fieldLayout: preset.layout,
+      selectedFields: fieldLayout.keysOf(preset.layout)
+    }, items);
+  }
+
+  async function switchTo(id) {
+    const { all, active } = await list();
+    const target = all.find((preset) => preset.id === id);
+    if (!target) return false;
+    if (target !== active) await activate(target, itemFor(active));
+    return true;
+  }
+
+  function templateFor(team) {
+    const keys = NS.fieldRegistry.STATIC_FIELDS
+      .filter((field) => field.group === `${team} Status`)
+      .map((field) => field.key);
+    return fieldLayout.fromKeys([...TEMPLATE_START, ...keys, ...TEMPLATE_END], DEFAULT_COLUMNS);
+  }
+
+  /* Add a layout and put it in use. `source` is a team name, or anything else
+   * for a copy of the layout in use. */
+  async function create(source) {
+    const { all, active } = await list();
+    if (all.length >= MAX_PRESETS) return false;
+    const fromTeam = TEAMS.includes(source);
+    const preset = {
+      id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+      name: uniqueName(fromTeam ? source : active.name, all),
+      order: Math.max(...all.map((other) => other.order)) + 1,
+      columns: fromTeam ? DEFAULT_COLUMNS : active.columns,
+      layout: fromTeam ? templateFor(source) : active.layout
+    };
+    await activate(preset, { ...itemFor(active), ...itemFor(preset) });
+    return true;
+  }
+
+  async function rename(id, name) {
+    const { all } = await list();
+    const preset = all.find((other) => other.id === id);
+    const wanted = cleanName(name);
+    if (!preset || !wanted || wanted === preset.name) return;
+    const others = all.filter((other) => other !== preset);
+    await NS.storage.set({}, itemFor({ ...preset, name: uniqueName(wanted, others) }));
+  }
+
+  async function remove(id) {
+    const { all, active } = await list();
+    const index = all.findIndex((preset) => preset.id === id);
+    if (index === -1 || all.length < 2) return;
+    if (all[index] === active) await activate(all[index - 1] || all[index + 1], {});
+    await chrome.storage.sync.remove(PRESET_KEY_PREFIX + id);
+  }
+
+  NS.presets = { MAX_PRESETS, list, switchTo, create, rename, remove };
+})(typeof self !== 'undefined' ? self : globalThis);
+
+/* src/shared/visit-history.js */
+/* Remembers what each opportunity looked like, to show what changed since the
+ * last visit. Everything stays in `chrome.storage.local` on this computer.
+ *
+ * One entry per host and record:
+ *   now     the values seen most recently
+ *   at      when the record was last on screen
+ *   base    the values at the end of the previous visit; `now` is compared
+ *           with these
+ *   baseAt  when that visit ended
+ *
+ * A visit ends after 30 minutes away, so reloading keeps the marks. */
+(function (root) {
+  'use strict';
+  const NS = (root.SNCRM = root.SNCRM || {});
+  const { extensionContext } = NS;
+  const log = NS.log.make('visits');
+  const KEY_PREFIX = 'sncrm.visit.v1.';
+  const MINUTE_MS = 60 * 1000;
+  const BREAK_MS = 30 * MINUTE_MS;
+  const SAVE_EVERY_MS = 5 * MINUTE_MS;
+  const MAX_RECORDS = 200;
+  const MAX_AGE_MS = 90 * 24 * 60 * MINUTE_MS;
+  const MAX_TEXT_LENGTH = 120;
+  /* A value counts once it has stayed the same this long. A blank field looks
+   * the same as one that has not loaded yet, so it needs to stay blank for as
+   * long as the panel waits for slow fields. */
+  const VALUE_SETTLE_MS = 3000;
+  const BLANK_SETTLE_MS = 30 * 1000;
+
+  /* Tells texts apart without keeping them (cyrb53, a public-domain hash). */
+  function fingerprint(text) {
+    let a = 0xdeadbeef;
+    let b = 0x41c6ce57;
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i);
+      a = Math.imul(a ^ code, 2654435761);
+      b = Math.imul(b ^ code, 1597334677);
+    }
+    a = Math.imul(a ^ (a >>> 16), 2246822507) ^ Math.imul(b ^ (b >>> 13), 3266489909);
+    b = Math.imul(b ^ (b >>> 16), 2246822507) ^ Math.imul(a ^ (a >>> 13), 3266489909);
+    return (4294967296 * (2097151 & b) + (a >>> 0)).toString(36);
+  }
+
+  /* What to keep of a value: short text as it is, long text as { hash }. */
+  function keep(text, isLong) {
+    const line = String(text || '').replace(/\s+/g, ' ').trim();
+    if (!line || (!isLong && line.length <= MAX_TEXT_LENGTH)) return line;
+    return { hash: fingerprint(line) };
+  }
+
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const isPlainObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+  const isHidden = () => document.visibilityState === 'hidden';
+
+  function parse(raw) {
+    if (!isPlainObject(raw) || !Number.isFinite(raw.at) || !isPlainObject(raw.now)) return null;
+    return {
+      at: raw.at,
+      now: raw.now,
+      base: isPlainObject(raw.base) ? raw.base : {},
+      baseAt: Number.isFinite(raw.baseAt) ? raw.baseAt : 0
+    };
+  }
+
+  function report(what, error) {
+    if (extensionContext.isInvalidated(error)) log.debug(`extension reloaded during ${what}`);
+    else log.error(`${what} failed`, error);
+  }
+
+  async function read(key) {
+    try {
+      return parse((await chrome.storage.local.get(key))[key]);
+    } catch (error) {
+      report('read', error);
+      return null;
+    }
+  }
+
+  async function write(key, entry) {
+    try {
+      await chrome.storage.local.set({ [key]: entry });
+    } catch (error) {
+      report('write', error);
+    }
+  }
+
+  async function prune() {
+    try {
+      const items = await chrome.storage.local.get(null);
+      const oldest = Date.now() - MAX_AGE_MS;
+      const newestFirst = Object.keys(items)
+        .filter((key) => key.startsWith(KEY_PREFIX))
+        .map((key) => ({ key, at: (parse(items[key]) || { at: 0 }).at }))
+        .sort((a, b) => b.at - a.at);
+      const expired = newestFirst.filter(({ at }, index) => index >= MAX_RECORDS || at < oldest);
+      if (expired.length) await chrome.storage.local.remove(expired.map(({ key }) => key));
+    } catch (error) {
+      report('cleanup', error);
+    }
+  }
+
+  async function clear() {
+    const items = await chrome.storage.local.get(null);
+    await chrome.storage.local.remove(Object.keys(items).filter((key) => key.startsWith(KEY_PREFIX)));
+  }
+
+  /* Follows the record on screen. `onReady` is called when the history of the
+   * record has been read and `observe` can start to report changes. */
+  function createTracker({ onReady }) {
+    let key = null;
+    let entry = null;        // null until read
+    let opening = 0;
+    let seen = {};           // { [field]: { value, since } }
+    let lastValues = '';
+    let left = null;         // the record before this one: { key, values }
+    let savedAt = 0;
+    let dirty = false;
+    let pruned = false;
+
+    async function begin() {
+      const mine = ++opening;
+      const wanted = key;
+      entry = null;
+      seen = {};
+      const stored = await read(wanted);
+      if (mine !== opening) return;
+      const now = Date.now();
+      if (!stored) entry = { at: now, now: {}, base: {}, baseAt: 0 };
+      else if (now - stored.at > BREAK_MS) entry = { at: now, now: { ...stored.now }, base: stored.now, baseAt: stored.at };
+      else entry = stored;
+      savedAt = 0;
+      dirty = false;
+      onReady();
+    }
+
+    function save() {
+      savedAt = entry.at;
+      dirty = false;
+      const written = write(key, entry);
+      if (pruned) return;
+      pruned = true;
+      written.then(prune);
+    }
+
+    function onStorageChange(changes, area) {
+      // Cleared in the settings: this visit becomes the first one.
+      if (area === 'local' && changes[key] && changes[key].newValue === undefined) begin();
+    }
+
+    function open(record) {
+      const next = KEY_PREFIX + record;
+      if (next === key) return;
+      close();
+      key = next;
+      pruned = false;
+      try { chrome.storage.onChanged.addListener(onStorageChange); } catch { /* the extension is gone */ }
+      begin();
+    }
+
+    /* The tab was hidden: from here on, the user is away. */
+    function pause() {
+      if (!entry) return;
+      entry.at = Date.now();
+      save();
+    }
+
+    function close() {
+      if (!key) return;
+      try { chrome.storage.onChanged.removeListener(onStorageChange); } catch { /* already disconnected */ }
+      if (entry) {
+        if (!isHidden()) entry.at = Date.now();
+        if (dirty || entry.at !== savedAt) save();
+      }
+      left = { key, values: lastValues };
+      opening += 1;
+      key = null;
+      entry = null;
+      lastValues = '';
+    }
+
+    function changesIn(values) {
+      const changes = {};
+      for (const field of Object.keys(values)) {
+        if (!(field in entry.base) || !(field in entry.now)) continue;
+        if (!same(entry.now[field], entry.base[field])) {
+          changes[field] = { from: entry.base[field], since: entry.baseAt };
+        }
+      }
+      return changes;
+    }
+
+    /* `values`: what the form shows now, as { [field]: keep(…) }, without
+     * fields that are not on it. Returns the changes to mark, and in how many
+     * milliseconds to look again when some values have yet to settle. */
+    function observe(values) {
+      if (!entry) return { changes: {}, checkAgainIn: 0 };
+      if (isHidden()) return { changes: changesIn(values), checkAgainIn: 0 };
+      const now = Date.now();
+      if (now - entry.at > BREAK_MS) {
+        begin();
+        return { changes: {}, checkAgainIn: 0 };
+      }
+      lastValues = JSON.stringify(values);
+      // After moving to another record, the old form can stay up for a while.
+      if (left && left.key !== key && left.values === lastValues) return { changes: {}, checkAgainIn: 0 };
+      left = null;
+      entry.at = now;
+
+      let checkAgainIn = 0;
+      const before = seen;
+      seen = {};
+      for (const [field, value] of Object.entries(values)) {
+        const known = before[field];
+        seen[field] = known && same(known.value, value) ? known : { value, since: now };
+        const wait = seen[field].since + (value === '' ? BLANK_SETTLE_MS : VALUE_SETTLE_MS) - now;
+        if (wait > 0) {
+          checkAgainIn = checkAgainIn ? Math.min(checkAgainIn, wait) : wait;
+        } else if (!same(entry.now[field], value)) {
+          entry.now[field] = value;
+          dirty = true;
+        }
+      }
+      if (dirty || now - savedAt > SAVE_EVERY_MS) save();
+      return { changes: changesIn(values), checkAgainIn };
+    }
+
+    return { open, pause, close, observe };
+  }
+
+  NS.visitHistory = { keep, clear, createTracker };
 })(typeof self !== 'undefined' ? self : globalThis);
 
 /* src/content/extractors.js */
@@ -3907,6 +4310,13 @@
     return meta.renderAs === 'number' ? formatNumber(value) : value;
   }
 
+  /* The value as text to compare between visits. ServiceNow does not always
+   * list pills in the same order. */
+  function comparableText(meta, result) {
+    const badges = renderedValue(result) ? badgeItemsFor(meta, result) : [];
+    return badges.length ? badges.sort().join('; ') : displayText(meta, result);
+  }
+
   /* "in 3 days", "overdue 2 days", … or null for anything but a deadline. */
   function countdownBadge(meta, value) {
     const { parseSnDate, daysUntil, countdownTone, countdownLabel } = self.SNCRM.dates;
@@ -3929,6 +4339,33 @@
     });
   }
 
+  /* `change`: { from, since }, or nothing when the field is as it was. Long
+   * text is not kept, so there `from` is not text. */
+  function describeChange({ from, since }) {
+    const when = `your last visit, ${new Date(since).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}`;
+    if (typeof from !== 'string') return { text: 'Changed', title: `Changed since ${when}` };
+    if (!from) return { text: 'Changed, was empty', title: `Empty at ${when}` };
+    return { text: `Changed from ${from}`, title: `“${from}” at ${when}` };
+  }
+
+  /* Shows, updates or removes the "Changed" mark, placed right after `anchor`. */
+  function markChange(block, anchor, change) {
+    let mark = block._sncrmChangedEl;
+    if (!change) {
+      if (mark) mark.remove();
+      block._sncrmChangedEl = null;
+      return;
+    }
+    if (!mark) {
+      mark = el('div', { className: 'sncrm-changed' });
+      block._sncrmChangedEl = mark;
+      anchor.after(mark);
+    }
+    const { text, title } = describeChange(change);
+    mark.textContent = text;
+    mark.title = title;
+  }
+
   function ensureCardNodes(card) {
     let label = card && card._sncrmLabelEl;
     let valueRow = card && card._sncrmValueEl;
@@ -3945,7 +4382,7 @@
     return { label, valueRow };
   }
 
-  function updateCard(card, meta, result) {
+  function updateCard(card, meta, result, change) {
     const value = renderedValue(result);
     const badgeItems = badgeItemsFor(meta, result);
     const { label, valueRow } = ensureCardNodes(card);
@@ -3953,6 +4390,7 @@
     card.dataset.sncrmField = meta.key;
     valueRow.className = 'sncrm-card-value' + (value ? '' : ' is-empty');
     valueRow.replaceChildren();
+    markChange(card, valueRow, change);
 
     if (!value) {
       valueRow.textContent = '—';
@@ -3994,8 +4432,8 @@
     return card;
   }
 
-  function buildCard(meta, result) {
-    return updateCard(el('div', { className: 'sncrm-card' }), meta, result);
+  function buildCard(meta, result, change) {
+    return updateCard(el('div', { className: 'sncrm-card' }), meta, result, change);
   }
 
   function gridSpanFor(meta, item, columns) {
@@ -4048,7 +4486,7 @@
     return document.getElementById(PANEL_ID);
   }
 
-  function buildShell({ collapsed, onToggle, onCopy, onRefresh, onConfigure, onJump }) {
+  function buildShell({ collapsed, onToggle, onCopy, onRefresh, onConfigure, onPreset, onJump }) {
     const panel = el('section', {
       attrs: {
         id: PANEL_ID,
@@ -4094,9 +4532,14 @@
     // Order: secondary actions first, primary toggle last so it anchors
     // visually on the right — the highest-traffic control sits closest to
     // the user's pointer.
+    const presets = el('select', {
+      className: 'sncrm-presets',
+      attrs: { 'aria-label': 'Layout', title: 'Layout', hidden: '' }
+    });
+    presets.addEventListener('change', () => onPreset(presets.value));
     const facts = el('div', { className: 'sncrm-facts' });
     const status = el('div', { className: 'sncrm-status', attrs: { role: 'status' } });
-    header.append(copyBtn, refreshBtn, configBtn, toggleBtn, facts, status);
+    header.append(copyBtn, refreshBtn, configBtn, toggleBtn, presets, facts, status);
 
     // `body` owns layout/scroll/chrome. `content` holds the rendered fields.
     // Rendering wipes `content` only — the resize handle (appended to `body`
@@ -4110,7 +4553,7 @@
     });
     body.append(content);
     panel.append(header, body);
-    return { panel, body, content, facts, status, toggleBtn };
+    return { panel, body, content, presets, facts, status, toggleBtn };
   }
 
   /* Which field a click asks to go to. The whole card counts, except its links
@@ -4141,6 +4584,13 @@
     clearTimeout(status._sncrmTimer);
     status.textContent = text;
     if (text) status._sncrmTimer = setTimeout(() => { status.textContent = ''; }, 4000);
+  }
+
+  /* The choice of layout. With a single layout there is nothing to choose. */
+  function renderPresets(shell, all, activeId) {
+    shell.presets.hidden = all.length < 2;
+    shell.presets.replaceChildren(...all.map(({ id, name }) => new Option(name, id)));
+    shell.presets.value = activeId;
   }
 
   /* Scroll to a field on the form, focus its control and mark it briefly. */
@@ -4279,6 +4729,7 @@
     block.className = `sncrm-md sncrm-md-${meta.key}` + (autoHeight ? ' is-auto-height' : '');
     block.dataset.sncrmField = meta.key;
     head._sncrmLabelTextEl.textContent = meta.label;
+    markChange(block, head._sncrmLabelTextEl, opts && opts.change);
     block._sncrmValue = value;
     body.className = 'sncrm-md-body' + (value ? '' : ' is-empty');
     if (value) {
@@ -4298,9 +4749,10 @@
     return `empty:${item && item.id ? item.id : index}`;
   }
 
-  function fieldSnapshot(meta, result, span, autoHeight) {
+  function fieldSnapshot(meta, result, span, autoHeight, change) {
     return {
       span,
+      change: change ? JSON.stringify(change) : '',
       autoHeight: !!autoHeight,
       value: renderedValue(result),
       badges: badgeItemsFor(meta, result),
@@ -4311,6 +4763,7 @@
 
   function sameFieldSnapshot(a, b) {
     if (!a || !b) return false;
+    if (a.change !== b.change) return false;
     if (a.span !== b.span || a.autoHeight !== b.autoHeight || a.value !== b.value || a.day !== b.day) return false;
     const aBadges = a.badges || [];
     const bBadges = b.badges || [];
@@ -4391,13 +4844,14 @@
       const result = results[item.key];
       const span = gridSpanFor(meta, item, columns);
       const prev = prevItems.get(id);
-      const snapshot = fieldSnapshot(meta, result, span, autoHeight);
+      const change = opts && opts.changes ? opts.changes[item.key] : null;
+      const snapshot = fieldSnapshot(meta, result, span, autoHeight, change);
       if (meta.renderAs === 'markdown') {
         const block = prev && prev.type === 'field' && prev.node.tagName === 'SECTION'
           ? prev.node
-          : buildMarkdownBlock(meta, snapshot.value, { autoHeight });
+          : buildMarkdownBlock(meta, snapshot.value, { autoHeight, change });
         if (!prev || prev.type !== 'field' || !sameFieldSnapshot(prev.snapshot, snapshot)) {
-          updateMarkdownBlock(block, meta, snapshot.value, { autoHeight });
+          updateMarkdownBlock(block, meta, snapshot.value, { autoHeight, change });
         }
         applyGridSpan(block, span);
         nextItems.set(id, { type: 'field', node: block, snapshot });
@@ -4405,9 +4859,9 @@
       } else {
         const card = prev && prev.type === 'field' && prev.node.tagName === 'DIV'
           ? prev.node
-          : buildCard(meta, result);
+          : buildCard(meta, result, change);
         if (!prev || prev.type !== 'field' || !sameFieldSnapshot(prev.snapshot, snapshot)) {
-          updateCard(card, meta, result);
+          updateCard(card, meta, result, change);
         }
         applyGridSpan(card, span);
         nextItems.set(id, { type: 'field', node: card, snapshot });
@@ -4619,7 +5073,7 @@
 
   NS.ui = {
     buildShell, setCollapsed, notify, renderSkeleton, renderEmpty, renderValues, renderKeyFacts,
-    revealField, displayText, mountInto, existing, remove, attachResize, effectiveColumnCount
+    renderPresets, revealField, displayText, comparableText, mountInto, existing, remove, attachResize, effectiveColumnCount
   };
 })(typeof self !== 'undefined' ? self : globalThis);
 
@@ -4709,7 +5163,7 @@
   const COMPLETION_POLL_MAX_MS = Math.max(HYDRATION_POLL_MS, 5000);
   const { isSupportedUrl, extractRecordId, recordLink } = NS.url;
   const { whenIdleAfter } = NS.schedule;
-  const { fieldLayout } = NS;
+  const { fieldLayout, presets, visitHistory } = NS;
   const storage = NS.storage;
   const discoveryStore = NS.discoveryStore || {
     async get() { return []; },
@@ -4812,6 +5266,10 @@
   let lastDiscoveryScanKey = '';
   let nextScopeDiscoveryId = 0;
   const scopeDiscoveryIds = new WeakMap();
+
+  const visits = visitHistory.createTracker({
+    onReady: () => { if (state === S.MOUNTED) rerenderValues(); }
+  });
 
   function isOverviewPanelEnabled(s) {
     return Boolean(s && s.enabled === true);
@@ -5071,6 +5529,8 @@
     flushHeightSave();
     stopRevalidateTimer();
     clearTimeout(jumpTimer);
+    clearTimeout(settleTimer);
+    visits.close();
     ui.remove();
     lastResults = null;
     lastResultsKey = '';
@@ -5157,7 +5617,11 @@
       log.debug('settings changed', settings);
       if (prevDebug !== settings.debug) log.info('debug toggled', settings.debug);
       evaluate();
-      if (cachedShell && state !== S.IDLE) applyPanelChrome();
+      if (cachedShell && state !== S.IDLE) {
+        applyPanelChrome();
+        refreshPresets();
+        followVisit();
+      }
       // Newly selected fields may still be loading, so allow a fresh window.
       resetCompletionPoll();
       if (state === S.MOUNTED) rerenderValues();
@@ -5189,6 +5653,7 @@
     visibilityHandler = () => {
       if (!isDocumentVisible()) {
         stopRevalidateTimer();
+        visits.pause();
         return;
       }
       restartRevalidateTimer();
@@ -5510,6 +5975,7 @@
     // instant feedback. If the preferred container shows up later, we
     // re-mount.
     mountSkeleton();
+    followVisit();
 
     hydrationDeadline = Date.now() + HYDRATION_TIMEOUT_MS;
     ensureWaitingObservers(activeScope);
@@ -5616,6 +6082,7 @@
       onCopy: copyOverview,
       onJump: jumpToField,
       onRefresh: refreshNow,
+      onPreset: switchPreset,
       onConfigure: () => {
         NS.messages.send({ type: MSG.OPEN_OPTIONS });
       }
@@ -5626,6 +6093,51 @@
   function togglePanel() {
     if (!cachedShell) return;
     ui.setCollapsed(cachedShell, !cachedShell.panel.classList.contains('is-collapsed'));
+  }
+
+  async function refreshPresets() {
+    const { all, active } = await presets.list();
+    if (cachedShell) ui.renderPresets(cachedShell, all, active.id);
+  }
+
+  async function switchPreset(id) {
+    const shell = cachedShell;
+    const ok = await presets.switchTo(id).catch(() => false);
+    if (ok) return; // the changed settings redraw the panel
+    ui.notify(shell, 'Couldn’t switch layout');
+    refreshPresets();
+  }
+
+  function followVisit() {
+    if (settings.trackChanges === true && currentRecordId) visits.open(`${location.host}/${currentRecordId}`);
+    else visits.close();
+  }
+
+  /* What changed since the last visit, for the fields on the form now. */
+  function changesSinceLastVisit(scope, keys, results) {
+    clearTimeout(settleTimer);
+    if (settings.trackChanges !== true) return {};
+    const values = {};
+    for (const key of keys) {
+      const meta = fieldRegistry.byKey[key];
+      if (!meta) continue;
+      const text = ui.comparableText(meta, results[key]);
+      if (!text) {
+        // Blank only counts when the field is there to be blank. It may also be
+        // in a closed section, or not on this form.
+        const target = locateField(scope, key);
+        if (!target || !target.visible) continue;
+      }
+      values[key] = visitHistory.keep(text, meta.renderAs === 'markdown');
+    }
+    const { changes, checkAgainIn } = visits.observe(values);
+    if (checkAgainIn) {
+      settleTimer = setTimeout(() => {
+        markExtractorCacheDirty();
+        rerenderValues();
+      }, checkAgainIn);
+    }
+    return changes;
   }
 
   async function copyOverview() {
@@ -5709,6 +6221,7 @@
   let cachedShell = null;
   let resizeControl = null;     // present while the panel has a drag handle
   let jumpTimer = null;
+  let settleTimer = null;       // looks again once values had time to settle
   let lastResults = null;       // latest extraction, for copying
   let lastResultsKey = '';      // fingerprint of the last rendered payload, used to skip no-op re-renders
   let completionTimer = null;   // polling fallback until all fields populated
@@ -5758,6 +6271,7 @@
     if (!cachedShell) {
       cachedShell = buildPanel();
       resizeControl = null;
+      refreshPresets();
     }
     const { panel } = cachedShell;
     if (currentRecordId) panel.setAttribute('data-record-id', currentRecordId);
@@ -5983,8 +6497,9 @@
     scheduleDiscoveryScan(token, scope);
 
     lastResults = results;
+    const changes = changesSinceLastVisit(scope, wantedKeys, results);
     const responsiveColumns = effectiveColumns();
-    const key = token + '|' + (settings.collapsedFields || []).join() + '|' + resultsFingerprint(
+    const key = token + '|' + (settings.collapsedFields || []).join() + '|' + JSON.stringify(changes) + '|' + resultsFingerprint(
       wantedKeys,
       results,
       settings.fieldLayout || [],
@@ -6003,7 +6518,8 @@
     ui.renderValues(cachedShell.content, settings.selectedFields, results, {
       columns: settings.columns,
       descriptionAutoHeight: settings.descriptionAutoHeight,
-      layout: settings.fieldLayout
+      layout: settings.fieldLayout,
+      changes
     });
     ui.renderKeyFacts(cachedShell, settings.collapsedFields, results);
     applyHeightMode(cachedShell.panel);

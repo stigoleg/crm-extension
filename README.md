@@ -41,6 +41,14 @@ Open any opportunity. The Overview panel appears at the top of the page.
   the keyboard, press Enter on the label.
 - **Copy:** copies all filled-in fields in your order, with a link to the
   record. The settings decide between Markdown and rich text.
+- **Layouts:** make up to ten named layouts in the settings, from the current one
+  or from the APPS, DPS or Advisory fields. Switch between them in the panel, the
+  popup or the settings.
+- **Changed:** a card is marked when its value changed since your last visit, and
+  shows the previous value. A visit ends when you have been away from the
+  opportunity for 30 minutes. Your own edits count too. A field that became
+  empty is marked after about 30 seconds, because until then it may still be
+  loading.
 - **Refresh:** reads the form again.
 - **Configure:** opens the settings, where you choose and arrange the fields.
   The extension's popup has the most common switches.
@@ -81,7 +89,7 @@ picked up without reloading the record.
 ```
 src/
   shared/        URL rule, settings, field layout, Markdown, dates, clipboard,
-                 overview export
+                 overview export, named layouts, visit history
   background/    service worker: badge, settings link, late injection
   content/       controller state machine, navigation tracker,
                  field registry, DOM extractors, UI, styles
@@ -102,6 +110,9 @@ src/
   normalized label-text match.
 - Settings persist in `chrome.storage.sync` with a versioned schema. The
   content script listens for storage changes and re-renders live.
+- The settings always hold the layout in use. Named layouts
+  (`src/shared/presets.js`) are stored copies, one sync item each, so the code
+  that draws the panel does not know about them.
 
 ## Markdown fields
 
@@ -160,13 +171,25 @@ larger change also check a real record:
 
 ## Permissions
 
-- `storage`: save settings.
+- `storage`: save settings, and what you have seen (below).
 - `scripting`: start the panel when an opportunity is opened from a list without
   a page load, and in tabs that are already open when the extension is
   installed or updated.
 - Access to `https://*.service-now.com` and `https://thehub.soprasteria.com`.
   Chrome ignores paths in `host_permissions`, so this covers the whole host. The
   panel itself only runs on opportunity records.
+
+## Stored data
+
+- **Settings and layouts** are in `chrome.storage.sync`, so Chrome syncs them
+  between your computers.
+- **Visit history** is in `chrome.storage.local` and stays on this computer. It
+  holds the values of the fields you show, for the 200 opportunities you visited
+  last and for at most 90 days. Texts over 120 characters and Markdown fields are
+  stored only as a fingerprint that shows whether they changed. The values are
+  not encrypted. The settings have a switch to turn this off and a button to
+  clear the history.
+- **Detected fields** (names and labels, no values) are also stored locally.
 
 The extension cannot see your browsing history or the address of tabs on other
 sites. It has no external libraries, no analytics and makes no network calls.

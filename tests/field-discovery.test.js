@@ -784,6 +784,7 @@ async function run() {
         },
         attachResize() {},
         renderKeyFacts() {},
+        renderPresets() {},
         renderSkeleton(content) {
           content.textContent = 'loading';
         },

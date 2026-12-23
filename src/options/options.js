@@ -1,6 +1,6 @@
 (function () {
   'use strict';
-  const { storage, discoveryStore, fieldRegistry, fieldLayout } = self.SNCRM;
+  const { storage, discoveryStore, fieldRegistry, fieldLayout, presets, visitHistory } = self.SNCRM;
   const { STATIC_FIELDS, byKey, staticByKey, isDetectedKey } = fieldRegistry;
 
   const $ = (id) => document.getElementById(id);
@@ -13,7 +13,15 @@
   const largeOriginalDescriptionCb = $('largeOriginalDescription');
   const descriptionCopyFormatSelect = $('descriptionCopyFormat');
   const debugCb = $('debug');
+  const trackChangesCb = $('trackChanges');
+  const clearHistoryBtn = $('clearHistory');
+  const historyStatus = $('historyStatus');
   const keyFactPickers = $('keyFactPickers');
+  const presetSelect = $('presetSelect');
+  const presetName = $('presetName');
+  const presetSource = $('presetSource');
+  const addPresetBtn = $('addPreset');
+  const deletePresetBtn = $('deletePreset');
   const detectedFieldsCard = $('detectedFieldsCard');
   const detectedFieldsHost = $('detectedFields');
   const fieldsHost = $('fields');
@@ -27,6 +35,8 @@
 
   let current = null;
   let saveTimer = null;
+  let saving = Promise.resolve();      // the last save, done or under way
+  let presetWork = Promise.resolve();  // the last change to the named layouts
   let dirtyKeys = new Set();
   let emptyIdSeed = 0;
   let draggingId = null;
@@ -184,30 +194,96 @@
     if (saveTimer) clearTimeout(saveTimer);
     saveIndicator.textContent = 'Saving…';
     saveIndicator.classList.add('saving');
-    saveTimer = setTimeout(async () => {
-      saveTimer = null;
-      const keys = Array.from(dirtyKeys);
-      dirtyKeys = new Set();
-      const patch = buildPatch(keys);
-      try {
-        const next = await storage.set(patch);
-        const pendingLocal = buildPatch(Array.from(dirtyKeys));
-        current = next;
-        Object.assign(current, pendingLocal);
-        ensureLayoutState();
-        saveIndicator.textContent = 'Saved';
-        saveIndicator.classList.remove('saving');
-        setTimeout(() => {
-          if (saveIndicator.textContent === 'Saved') saveIndicator.textContent = '';
-        }, 1200);
-        if (dirtyKeys.size) scheduleSave();
-      } catch (_e) {
-        keys.forEach((key) => dirtyKeys.add(key));
-        saveIndicator.textContent = 'Save failed';
-        saveIndicator.classList.remove('saving');
-      }
-    }, 200);
+    saveTimer = setTimeout(save, 200);
   }
+
+  function save() {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    saving = saving.then(writeDirtyKeys);
+    return saving;
+  }
+
+  async function writeDirtyKeys() {
+    const keys = Array.from(dirtyKeys);
+    dirtyKeys = new Set();
+    const patch = buildPatch(keys);
+    try {
+      const next = await storage.set(patch);
+      const pendingLocal = buildPatch(Array.from(dirtyKeys));
+      current = next;
+      Object.assign(current, pendingLocal);
+      ensureLayoutState();
+      saveIndicator.textContent = 'Saved';
+      saveIndicator.classList.remove('saving');
+      setTimeout(() => {
+        if (saveIndicator.textContent === 'Saved') saveIndicator.textContent = '';
+      }, 1200);
+      if (dirtyKeys.size) scheduleSave();
+    } catch (_e) {
+      keys.forEach((key) => dirtyKeys.add(key));
+      showSaveFailed();
+    }
+  }
+
+  function showSaveFailed() {
+    saveIndicator.textContent = 'Save failed';
+    saveIndicator.classList.remove('saving');
+  }
+
+  /* Save everything now. Throws when something could not be saved. */
+  async function flushSave() {
+    do await (saveTimer ? save() : saving); while (saveTimer);
+    if (dirtyKeys.size) throw new Error('unsaved changes');
+  }
+
+  /* ----- Named layouts ----- */
+
+  async function renderPresets() {
+    const { all, active } = await presets.list();
+    const isFull = all.length >= presets.MAX_PRESETS;
+    presetSelect.replaceChildren(...all.map(({ id, name }) => new Option(name, id)));
+    presetSelect.value = active.id;
+    // Leave a name alone while it is being typed.
+    if (document.activeElement !== presetName || presetName.value === presetName.defaultValue) {
+      presetName.value = active.name;
+    }
+    presetName.defaultValue = active.name;
+    if (all.length < 2 && document.activeElement === deletePresetBtn) presetSelect.focus();
+    deletePresetBtn.disabled = all.length < 2;
+    addPresetBtn.disabled = isFull;
+    addPresetBtn.title = isFull ? `There can be at most ${presets.MAX_PRESETS} layouts` : '';
+  }
+
+  /* One at a time, and only after pending edits are stored: those belong to
+   * the layout they were made in. */
+  function changePresets(action) {
+    presetWork = presetWork
+      .then(flushSave)
+      .then(action)
+      .catch(showSaveFailed)
+      .then(renderPresets);
+  }
+
+  presetSelect.addEventListener('change', () => {
+    const id = presetSelect.value;
+    changePresets(() => presets.switchTo(id));
+  });
+  addPresetBtn.addEventListener('click', () => {
+    const source = presetSource.value;
+    changePresets(() => presets.create(source));
+  });
+  presetName.addEventListener('change', () => {
+    const id = presetSelect.value;
+    const name = presetName.value;
+    presetName.value = presetName.defaultValue;
+    changePresets(() => presets.rename(id, name));
+  });
+  deletePresetBtn.addEventListener('click', () => {
+    const id = presetSelect.value;
+    if (!window.confirm(`Delete the layout “${presetName.defaultValue}”?`)) return;
+    changePresets(() => presets.remove(id));
+  });
 
   /* ----- Layout grid (drag, resize, spacers) ----- */
 
@@ -603,6 +679,13 @@
     scheduleSave();
   });
   bindToggle(debugCb, 'debug');
+  bindToggle(trackChangesCb, 'trackChanges');
+
+  clearHistoryBtn.addEventListener('click', async () => {
+    historyStatus.textContent = '';
+    const ok = await visitHistory.clear().then(() => true, () => false);
+    historyStatus.textContent = ok ? 'History cleared.' : 'Couldn’t clear the history.';
+  });
 
   /* ----- Key facts ----- */
 
@@ -676,6 +759,7 @@
     current.panelHeightPercent = defaults.panelHeightPercent;
     current.originalDescriptionHeight = defaults.originalDescriptionHeight;
     current.collapsedFields = cloneValue(defaults.collapsedFields);
+    current.trackChanges = defaults.trackChanges;
     current.debug = defaults.debug;
     current.columns = defaults.columns;
     syncSelectedFieldsFromLayout();
@@ -694,6 +778,7 @@
       'panelHeightPercent',
       'originalDescriptionHeight',
       'collapsedFields',
+      'trackChanges',
       'debug',
       'columns'
     );
@@ -712,6 +797,7 @@
     descriptionCopyFormatSelect.value =
       current.descriptionCopyFormat === 'rich' ? 'rich' : 'markdown';
     debugCb.checked = current.debug;
+    trackChangesCb.checked = current.trackChanges;
     renderColumnsSegment();
     renderKeyFactPickers();
     renderLayout();
@@ -723,6 +809,7 @@
 
   storage.onChange((next) => {
     if (!current) return;
+    renderPresets();
     if (dirtyKeys.size > 0) {
       for (const key of dirtyKeys) next[key] = cloneValue(current[key]);
     }
@@ -760,5 +847,6 @@
       applyDiscoveredFields(discoveredFields);
     }
     applyCurrentToControls();
+    renderPresets();
   });
 })();

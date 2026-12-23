@@ -1,7 +1,7 @@
 (function (root) {
   'use strict';
   const NS = (root.SNCRM = root.SNCRM || {});
-  const { STORAGE_KEY, SETTINGS_VERSION } = NS.constants;
+  const { STORAGE_KEY, SETTINGS_VERSION, PRESET_KEY_PREFIX } = NS.constants;
   const log = NS.log.make('storage');
   const DEFAULT_COLUMNS = 3;
   const { extensionContext, fieldLayout } = NS;
@@ -48,6 +48,10 @@
     descriptionAutoHeight: true,
     /* Key facts shown beside the buttons while the panel is collapsed. */
     collapsedFields: ['stage', 'apps_status', 'due_date'],
+    /* Mark fields that changed since the last visit to a record. */
+    trackChanges: true,
+    /* The named layout that `columns` and `fieldLayout` belong to. */
+    activePreset: 'default',
     fieldLayout: fieldLayout.fromKeys(DEFAULT_FIELDS, DEFAULT_COLUMNS),
     selectedFields: DEFAULT_FIELDS.slice()
   });
@@ -90,6 +94,8 @@
     }
     if (typeof raw.panelFullHeight === 'boolean') out.panelFullHeight = raw.panelFullHeight;
     if (typeof raw.descriptionAutoHeight === 'boolean') out.descriptionAutoHeight = raw.descriptionAutoHeight;
+    if (typeof raw.trackChanges === 'boolean') out.trackChanges = raw.trackChanges;
+    if (typeof raw.activePreset === 'string' && raw.activePreset) out.activePreset = raw.activePreset;
     if (Array.isArray(raw.collapsedFields)) {
       out.collapsedFields = fieldLayout.normalizeKeys(raw.collapsedFields).slice(0, fieldLayout.MAX_KEY_FACTS);
     }
@@ -140,14 +146,16 @@
     }
   }
 
-  async function set(patch) {
+  /* Save changed settings. `alongside` holds other sync items that belong to
+   * the same change and must be saved in the same write. */
+  async function set(patch, alongside = {}) {
     const current = await get();
     const nextPatch = { ...patch };
     if (!Object.prototype.hasOwnProperty.call(nextPatch, 'fieldLayout') && Array.isArray(nextPatch.selectedFields)) {
       nextPatch.fieldLayout = fieldLayout.fromKeys(fieldLayout.normalizeKeys(nextPatch.selectedFields), current.columns);
     }
     const next = normalize({ ...current, ...nextPatch });
-    const entries = {};
+    const entries = { ...alongside };
     for (const key of SETTING_KEYS) {
       if (!Object.prototype.hasOwnProperty.call(nextPatch || {}, key)) continue;
       if (sameValue(current[key], next[key])) continue;
@@ -172,10 +180,11 @@
     }
   }
 
+  /* Called for changes to the settings and to the named layouts. */
   function onChange(listener) {
     const handler = (changes, area) => {
       if (area !== 'sync') return;
-      if (!Object.keys(changes).some((key) => STORAGE_WATCH_KEYS.has(key))) {
+      if (!Object.keys(changes).some((key) => STORAGE_WATCH_KEYS.has(key) || key.startsWith(PRESET_KEY_PREFIX))) {
         return;
       }
       get()

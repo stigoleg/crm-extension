@@ -122,6 +122,13 @@
     return meta.renderAs === 'number' ? formatNumber(value) : value;
   }
 
+  /* The value as text to compare between visits. ServiceNow does not always
+   * list pills in the same order. */
+  function comparableText(meta, result) {
+    const badges = renderedValue(result) ? badgeItemsFor(meta, result) : [];
+    return badges.length ? badges.sort().join('; ') : displayText(meta, result);
+  }
+
   /* "in 3 days", "overdue 2 days", … or null for anything but a deadline. */
   function countdownBadge(meta, value) {
     const { parseSnDate, daysUntil, countdownTone, countdownLabel } = self.SNCRM.dates;
@@ -144,6 +151,33 @@
     });
   }
 
+  /* `change`: { from, since }, or nothing when the field is as it was. Long
+   * text is not kept, so there `from` is not text. */
+  function describeChange({ from, since }) {
+    const when = `your last visit, ${new Date(since).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}`;
+    if (typeof from !== 'string') return { text: 'Changed', title: `Changed since ${when}` };
+    if (!from) return { text: 'Changed, was empty', title: `Empty at ${when}` };
+    return { text: `Changed from ${from}`, title: `“${from}” at ${when}` };
+  }
+
+  /* Shows, updates or removes the "Changed" mark, placed right after `anchor`. */
+  function markChange(block, anchor, change) {
+    let mark = block._sncrmChangedEl;
+    if (!change) {
+      if (mark) mark.remove();
+      block._sncrmChangedEl = null;
+      return;
+    }
+    if (!mark) {
+      mark = el('div', { className: 'sncrm-changed' });
+      block._sncrmChangedEl = mark;
+      anchor.after(mark);
+    }
+    const { text, title } = describeChange(change);
+    mark.textContent = text;
+    mark.title = title;
+  }
+
   function ensureCardNodes(card) {
     let label = card && card._sncrmLabelEl;
     let valueRow = card && card._sncrmValueEl;
@@ -160,7 +194,7 @@
     return { label, valueRow };
   }
 
-  function updateCard(card, meta, result) {
+  function updateCard(card, meta, result, change) {
     const value = renderedValue(result);
     const badgeItems = badgeItemsFor(meta, result);
     const { label, valueRow } = ensureCardNodes(card);
@@ -168,6 +202,7 @@
     card.dataset.sncrmField = meta.key;
     valueRow.className = 'sncrm-card-value' + (value ? '' : ' is-empty');
     valueRow.replaceChildren();
+    markChange(card, valueRow, change);
 
     if (!value) {
       valueRow.textContent = '—';
@@ -209,8 +244,8 @@
     return card;
   }
 
-  function buildCard(meta, result) {
-    return updateCard(el('div', { className: 'sncrm-card' }), meta, result);
+  function buildCard(meta, result, change) {
+    return updateCard(el('div', { className: 'sncrm-card' }), meta, result, change);
   }
 
   function gridSpanFor(meta, item, columns) {
@@ -263,7 +298,7 @@
     return document.getElementById(PANEL_ID);
   }
 
-  function buildShell({ collapsed, onToggle, onCopy, onRefresh, onConfigure, onJump }) {
+  function buildShell({ collapsed, onToggle, onCopy, onRefresh, onConfigure, onPreset, onJump }) {
     const panel = el('section', {
       attrs: {
         id: PANEL_ID,
@@ -309,9 +344,14 @@
     // Order: secondary actions first, primary toggle last so it anchors
     // visually on the right — the highest-traffic control sits closest to
     // the user's pointer.
+    const presets = el('select', {
+      className: 'sncrm-presets',
+      attrs: { 'aria-label': 'Layout', title: 'Layout', hidden: '' }
+    });
+    presets.addEventListener('change', () => onPreset(presets.value));
     const facts = el('div', { className: 'sncrm-facts' });
     const status = el('div', { className: 'sncrm-status', attrs: { role: 'status' } });
-    header.append(copyBtn, refreshBtn, configBtn, toggleBtn, facts, status);
+    header.append(copyBtn, refreshBtn, configBtn, toggleBtn, presets, facts, status);
 
     // `body` owns layout/scroll/chrome. `content` holds the rendered fields.
     // Rendering wipes `content` only — the resize handle (appended to `body`
@@ -325,7 +365,7 @@
     });
     body.append(content);
     panel.append(header, body);
-    return { panel, body, content, facts, status, toggleBtn };
+    return { panel, body, content, presets, facts, status, toggleBtn };
   }
 
   /* Which field a click asks to go to. The whole card counts, except its links
@@ -356,6 +396,13 @@
     clearTimeout(status._sncrmTimer);
     status.textContent = text;
     if (text) status._sncrmTimer = setTimeout(() => { status.textContent = ''; }, 4000);
+  }
+
+  /* The choice of layout. With a single layout there is nothing to choose. */
+  function renderPresets(shell, all, activeId) {
+    shell.presets.hidden = all.length < 2;
+    shell.presets.replaceChildren(...all.map(({ id, name }) => new Option(name, id)));
+    shell.presets.value = activeId;
   }
 
   /* Scroll to a field on the form, focus its control and mark it briefly. */
@@ -494,6 +541,7 @@
     block.className = `sncrm-md sncrm-md-${meta.key}` + (autoHeight ? ' is-auto-height' : '');
     block.dataset.sncrmField = meta.key;
     head._sncrmLabelTextEl.textContent = meta.label;
+    markChange(block, head._sncrmLabelTextEl, opts && opts.change);
     block._sncrmValue = value;
     body.className = 'sncrm-md-body' + (value ? '' : ' is-empty');
     if (value) {
@@ -513,9 +561,10 @@
     return `empty:${item && item.id ? item.id : index}`;
   }
 
-  function fieldSnapshot(meta, result, span, autoHeight) {
+  function fieldSnapshot(meta, result, span, autoHeight, change) {
     return {
       span,
+      change: change ? JSON.stringify(change) : '',
       autoHeight: !!autoHeight,
       value: renderedValue(result),
       badges: badgeItemsFor(meta, result),
@@ -526,6 +575,7 @@
 
   function sameFieldSnapshot(a, b) {
     if (!a || !b) return false;
+    if (a.change !== b.change) return false;
     if (a.span !== b.span || a.autoHeight !== b.autoHeight || a.value !== b.value || a.day !== b.day) return false;
     const aBadges = a.badges || [];
     const bBadges = b.badges || [];
@@ -606,13 +656,14 @@
       const result = results[item.key];
       const span = gridSpanFor(meta, item, columns);
       const prev = prevItems.get(id);
-      const snapshot = fieldSnapshot(meta, result, span, autoHeight);
+      const change = opts && opts.changes ? opts.changes[item.key] : null;
+      const snapshot = fieldSnapshot(meta, result, span, autoHeight, change);
       if (meta.renderAs === 'markdown') {
         const block = prev && prev.type === 'field' && prev.node.tagName === 'SECTION'
           ? prev.node
-          : buildMarkdownBlock(meta, snapshot.value, { autoHeight });
+          : buildMarkdownBlock(meta, snapshot.value, { autoHeight, change });
         if (!prev || prev.type !== 'field' || !sameFieldSnapshot(prev.snapshot, snapshot)) {
-          updateMarkdownBlock(block, meta, snapshot.value, { autoHeight });
+          updateMarkdownBlock(block, meta, snapshot.value, { autoHeight, change });
         }
         applyGridSpan(block, span);
         nextItems.set(id, { type: 'field', node: block, snapshot });
@@ -620,9 +671,9 @@
       } else {
         const card = prev && prev.type === 'field' && prev.node.tagName === 'DIV'
           ? prev.node
-          : buildCard(meta, result);
+          : buildCard(meta, result, change);
         if (!prev || prev.type !== 'field' || !sameFieldSnapshot(prev.snapshot, snapshot)) {
-          updateCard(card, meta, result);
+          updateCard(card, meta, result, change);
         }
         applyGridSpan(card, span);
         nextItems.set(id, { type: 'field', node: card, snapshot });
@@ -834,6 +885,6 @@
 
   NS.ui = {
     buildShell, setCollapsed, notify, renderSkeleton, renderEmpty, renderValues, renderKeyFacts,
-    revealField, displayText, mountInto, existing, remove, attachResize, effectiveColumnCount
+    renderPresets, revealField, displayText, comparableText, mountInto, existing, remove, attachResize, effectiveColumnCount
   };
 })(typeof self !== 'undefined' ? self : globalThis);

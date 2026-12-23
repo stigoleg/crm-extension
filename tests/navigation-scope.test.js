@@ -695,6 +695,7 @@ async function run() {
       },
       attachResize() {},
         renderKeyFacts() {},
+        renderPresets() {},
       renderSkeleton(content) {
         renderSkeletonCalls++;
         content.textContent = 'loading';
@@ -866,6 +867,7 @@ async function run() {
       },
       attachResize() {},
         renderKeyFacts() {},
+        renderPresets() {},
       renderSkeleton(content) {
         content.textContent = 'loading';
       },
@@ -1005,6 +1007,7 @@ async function run() {
       },
       attachResize() {},
         renderKeyFacts() {},
+        renderPresets() {},
       renderSkeleton(content) {
         content.textContent = 'loading';
       },
@@ -1150,6 +1153,7 @@ async function run() {
       },
       attachResize() {},
         renderKeyFacts() {},
+        renderPresets() {},
       renderSkeleton(content) {
         content.textContent = 'loading';
       },
@@ -1281,6 +1285,7 @@ async function run() {
         },
         attachResize() {},
         renderKeyFacts() {},
+        renderPresets() {},
         renderSkeleton(content) {
           renderSkeletonCalls++;
           content.textContent = 'loading';
@@ -1425,6 +1430,7 @@ async function run() {
         },
         attachResize() {},
         renderKeyFacts() {},
+        renderPresets() {},
         renderSkeleton(content) {
           content.textContent = 'loading';
         },
@@ -1994,6 +2000,7 @@ async function run() {
         },
         attachResize() {},
         renderKeyFacts() {},
+        renderPresets() {},
         renderSkeleton(content) {
           content.textContent = 'loading';
         },
@@ -2177,6 +2184,7 @@ async function run() {
         },
         attachResize() {},
         renderKeyFacts() {},
+        renderPresets() {},
         renderSkeleton(content) {
           content.textContent = 'loading';
         },
@@ -2329,6 +2337,7 @@ async function run() {
         },
         attachResize() {},
         renderKeyFacts() {},
+        renderPresets() {},
         renderSkeleton(content) {
           renderSkeletonCalls++;
           content.textContent = 'loading';
@@ -2605,6 +2614,7 @@ function installControllerEnv(window, initialSettings, opts) {
       remove() { const p = window.document.getElementById(panelId); if (p && p.parentNode) p.parentNode.removeChild(p); },
       attachResize() {},
         renderKeyFacts() {},
+        renderPresets() {},
       renderSkeleton(content) { content.textContent = 'loading'; },
       renderEmpty(content, message) { content.textContent = message; },
       renderValues(content) { content.textContent = 'values'; }

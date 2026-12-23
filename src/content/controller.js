@@ -19,7 +19,7 @@
   const COMPLETION_POLL_MAX_MS = Math.max(HYDRATION_POLL_MS, 5000);
   const { isSupportedUrl, extractRecordId, recordLink } = NS.url;
   const { whenIdleAfter } = NS.schedule;
-  const { fieldLayout } = NS;
+  const { fieldLayout, presets, visitHistory } = NS;
   const storage = NS.storage;
   const discoveryStore = NS.discoveryStore || {
     async get() { return []; },
@@ -122,6 +122,10 @@
   let lastDiscoveryScanKey = '';
   let nextScopeDiscoveryId = 0;
   const scopeDiscoveryIds = new WeakMap();
+
+  const visits = visitHistory.createTracker({
+    onReady: () => { if (state === S.MOUNTED) rerenderValues(); }
+  });
 
   function isOverviewPanelEnabled(s) {
     return Boolean(s && s.enabled === true);
@@ -381,6 +385,8 @@
     flushHeightSave();
     stopRevalidateTimer();
     clearTimeout(jumpTimer);
+    clearTimeout(settleTimer);
+    visits.close();
     ui.remove();
     lastResults = null;
     lastResultsKey = '';
@@ -467,7 +473,11 @@
       log.debug('settings changed', settings);
       if (prevDebug !== settings.debug) log.info('debug toggled', settings.debug);
       evaluate();
-      if (cachedShell && state !== S.IDLE) applyPanelChrome();
+      if (cachedShell && state !== S.IDLE) {
+        applyPanelChrome();
+        refreshPresets();
+        followVisit();
+      }
       // Newly selected fields may still be loading, so allow a fresh window.
       resetCompletionPoll();
       if (state === S.MOUNTED) rerenderValues();
@@ -499,6 +509,7 @@
     visibilityHandler = () => {
       if (!isDocumentVisible()) {
         stopRevalidateTimer();
+        visits.pause();
         return;
       }
       restartRevalidateTimer();
@@ -820,6 +831,7 @@
     // instant feedback. If the preferred container shows up later, we
     // re-mount.
     mountSkeleton();
+    followVisit();
 
     hydrationDeadline = Date.now() + HYDRATION_TIMEOUT_MS;
     ensureWaitingObservers(activeScope);
@@ -926,6 +938,7 @@
       onCopy: copyOverview,
       onJump: jumpToField,
       onRefresh: refreshNow,
+      onPreset: switchPreset,
       onConfigure: () => {
         NS.messages.send({ type: MSG.OPEN_OPTIONS });
       }
@@ -936,6 +949,51 @@
   function togglePanel() {
     if (!cachedShell) return;
     ui.setCollapsed(cachedShell, !cachedShell.panel.classList.contains('is-collapsed'));
+  }
+
+  async function refreshPresets() {
+    const { all, active } = await presets.list();
+    if (cachedShell) ui.renderPresets(cachedShell, all, active.id);
+  }
+
+  async function switchPreset(id) {
+    const shell = cachedShell;
+    const ok = await presets.switchTo(id).catch(() => false);
+    if (ok) return; // the changed settings redraw the panel
+    ui.notify(shell, 'Couldn’t switch layout');
+    refreshPresets();
+  }
+
+  function followVisit() {
+    if (settings.trackChanges === true && currentRecordId) visits.open(`${location.host}/${currentRecordId}`);
+    else visits.close();
+  }
+
+  /* What changed since the last visit, for the fields on the form now. */
+  function changesSinceLastVisit(scope, keys, results) {
+    clearTimeout(settleTimer);
+    if (settings.trackChanges !== true) return {};
+    const values = {};
+    for (const key of keys) {
+      const meta = fieldRegistry.byKey[key];
+      if (!meta) continue;
+      const text = ui.comparableText(meta, results[key]);
+      if (!text) {
+        // Blank only counts when the field is there to be blank. It may also be
+        // in a closed section, or not on this form.
+        const target = locateField(scope, key);
+        if (!target || !target.visible) continue;
+      }
+      values[key] = visitHistory.keep(text, meta.renderAs === 'markdown');
+    }
+    const { changes, checkAgainIn } = visits.observe(values);
+    if (checkAgainIn) {
+      settleTimer = setTimeout(() => {
+        markExtractorCacheDirty();
+        rerenderValues();
+      }, checkAgainIn);
+    }
+    return changes;
   }
 
   async function copyOverview() {
@@ -1019,6 +1077,7 @@
   let cachedShell = null;
   let resizeControl = null;     // present while the panel has a drag handle
   let jumpTimer = null;
+  let settleTimer = null;       // looks again once values had time to settle
   let lastResults = null;       // latest extraction, for copying
   let lastResultsKey = '';      // fingerprint of the last rendered payload, used to skip no-op re-renders
   let completionTimer = null;   // polling fallback until all fields populated
@@ -1068,6 +1127,7 @@
     if (!cachedShell) {
       cachedShell = buildPanel();
       resizeControl = null;
+      refreshPresets();
     }
     const { panel } = cachedShell;
     if (currentRecordId) panel.setAttribute('data-record-id', currentRecordId);
@@ -1293,8 +1353,9 @@
     scheduleDiscoveryScan(token, scope);
 
     lastResults = results;
+    const changes = changesSinceLastVisit(scope, wantedKeys, results);
     const responsiveColumns = effectiveColumns();
-    const key = token + '|' + (settings.collapsedFields || []).join() + '|' + resultsFingerprint(
+    const key = token + '|' + (settings.collapsedFields || []).join() + '|' + JSON.stringify(changes) + '|' + resultsFingerprint(
       wantedKeys,
       results,
       settings.fieldLayout || [],
@@ -1313,7 +1374,8 @@
     ui.renderValues(cachedShell.content, settings.selectedFields, results, {
       columns: settings.columns,
       descriptionAutoHeight: settings.descriptionAutoHeight,
-      layout: settings.fieldLayout
+      layout: settings.fieldLayout,
+      changes
     });
     ui.renderKeyFacts(cachedShell, settings.collapsedFields, results);
     applyHeightMode(cachedShell.panel);

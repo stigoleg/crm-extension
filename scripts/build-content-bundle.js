@@ -21,6 +21,8 @@ const sourceFiles = [
   'src/shared/overview-export.js',
   'src/shared/dates.js',
   'src/content/field-registry.js',
+  'src/shared/presets.js',
+  'src/shared/visit-history.js',
   'src/content/extractors.js',
   'src/content/section-expander.js',
   'src/content/original-description-enhancer.js',

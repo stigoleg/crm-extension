@@ -1,6 +1,6 @@
 (function () {
   'use strict';
-  const { storage, messages, constants } = self.SNCRM;
+  const { storage, messages, constants, presets } = self.SNCRM;
   const { MSG } = constants;
 
   const $ = (id) => document.getElementById(id);
@@ -11,6 +11,8 @@
   const enabledCb = $('enabled');
   const expandedCb = $('expanded');
   const debugCb = $('debug');
+  const presetRow = $('presetRow');
+  const presetSelect = $('preset');
   const refreshBtn = $('refresh');
   const openOptionsBtn = $('openOptions');
 
@@ -51,6 +53,11 @@
     expandedCb.checked = !settings.defaultCollapsed;
     debugCb.checked = Boolean(settings.debug);
 
+    const { all, active } = await presets.list();
+    presetRow.hidden = all.length < 2;
+    presetSelect.replaceChildren(...all.map(({ id, name }) => new Option(name, id)));
+    presetSelect.value = active.id;
+
     const res = await messages.send({ type: MSG.GET_STATUS });
     supported = Boolean(res && res.supported);
     currentTabId = res && res.tabId;
@@ -77,6 +84,10 @@
   enabledCb.addEventListener('change', () => patch({ enabled: enabledCb.checked }));
   expandedCb.addEventListener('change', () => patch({ defaultCollapsed: !expandedCb.checked }));
   debugCb.addEventListener('change', () => patch({ debug: debugCb.checked }));
+  presetSelect.addEventListener('change', async () => {
+    const ok = await presets.switchTo(presetSelect.value).catch(() => false);
+    if (!ok) render();
+  });
 
   refreshBtn.addEventListener('click', async () => {
     if (!supported || currentTabId == null) return;
